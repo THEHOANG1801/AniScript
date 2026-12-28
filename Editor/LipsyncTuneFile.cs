@@ -314,7 +314,9 @@ public static class LipsyncTuneFileIO
             }
 
             Transform root = target.GetSampleRoot().transform;
-            bool restoreSampleRoot = data.version >= 3 && data.hasSampleRootPath;
+            // Tune files carry authoring rig metadata, but loading a tune must not
+            // replace the character's currently selected root or bone mapping.
+            bool restoreSampleRoot = false;
             bool sampleRootPathMismatch = false;
             if (restoreSampleRoot)
             {
@@ -341,7 +343,7 @@ public static class LipsyncTuneFileIO
                 }
             }
 
-            bool restoreRigSetup = data.version >= 3 && !sampleRootPathMismatch && data.hasRigSetup && data.mouthBones != null && data.lipRing != null;
+            bool restoreRigSetup = false;
             Transform savedMouthRoot = null;
             var savedMouthBones = new List<LipsyncGM.MouthBone>();
             var savedLipRing = new List<Transform>();
@@ -381,7 +383,7 @@ public static class LipsyncTuneFileIO
                 }
             }
 
-            bool restoreBoneDeltas = data.version >= 4 && !sampleRootPathMismatch && data.hasBoneDeltas && data.boneDeltas != null;
+            bool restoreBoneDeltas = data.version >= 4 && data.hasBoneDeltas && data.boneDeltas != null;
             var loadedBoneDeltas = new List<LipsyncGM.PoseBoneDelta>();
             if (restoreBoneDeltas)
             {
