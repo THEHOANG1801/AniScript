@@ -61,7 +61,7 @@ public static class LipsyncGMPreset
     static readonly HashSet<string> SkipFields = new HashSet<string>
     {
         "sampleRoot", "mouthRoot", "mouthBones", "slots", "text", "audioClip", "audioSource",
-        "poseParams", "lipRing", "bones", "restPos", "restRot", "restScl", "defaultPose"
+        "poseParams", "poseBoneDeltas", "lipRing", "bones", "restPos", "restRot", "restScl", "defaultPose"
     };
 
     class Setting
@@ -885,8 +885,12 @@ public static class LipsyncGMPreset
                 target.presetFile = presetAsset as TextAsset;
                 EditorUtility.SetDirty(target);
                 Remember();
+                if (presetAsset != null) defer(() => LoadNow(target, notify));
             }
-            if (GUILayout.Button("Browse", GUILayout.Width(60))) Browse(notify);
+            if (GUILayout.Button("Browse", GUILayout.Width(58)))
+                defer(() => { if (Browse(notify)) LoadNow(target, notify); });
+            if (GUILayout.Button("Save", GUILayout.Width(58))) defer(() => SaveNow(target, false, notify));
+            if (GUILayout.Button("Save As...", GUILayout.Width(78))) defer(() => SaveNow(target, true, notify));
         }
 
         if (presetAsset != null)
@@ -906,17 +910,6 @@ public static class LipsyncGMPreset
             opt.settings = EditorGUILayout.ToggleLeft("Component parameters", opt.settings);
             opt.resetUnlisted = EditorGUILayout.ToggleLeft("Reset anything not in the preset to its default", opt.resetUnlisted);
             opt.bake = EditorGUILayout.ToggleLeft("Bake poses after loading", opt.bake);
-        }
-
-        using (new EditorGUILayout.HorizontalScope())
-        {
-            bool wasGuiEnabled = GUI.enabled;
-            GUI.enabled = true;
-            if (GUILayout.Button("Load Preset", GUILayout.Height(24)))
-                defer(() => { if (Browse(notify)) LoadNow(target, notify); });
-            GUI.enabled = wasGuiEnabled;
-            if (GUILayout.Button("Save", GUILayout.Height(24))) defer(() => SaveNow(target, false, notify));
-            if (GUILayout.Button("Save As...", GUILayout.Height(24))) defer(() => SaveNow(target, true, notify));
         }
 
         if (!string.IsNullOrEmpty(lastReport))

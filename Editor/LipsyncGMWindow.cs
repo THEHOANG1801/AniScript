@@ -239,6 +239,7 @@ public class LipsyncGMWindow : EditorWindow
         EditorGUILayout.HelpBox(
             "Step 0: select the Set A bones in the Hierarchy, click '＋ Add Selected Bones', then 'Assign Roles'. Correct any roles that are wrong. Keep the character in its neutral pose while assigning roles.\n" +
             "The tongue usually has two bones. Add both; the tool detects the tongue base and tip from the hierarchy, or assign TongueBase / TongueTip manually.\n" +
+            "Load .lstune to restore its viseme parameters, base pose, pose settings, bone mapping, and per-bone position/rotation deltas. Suggest applies the deltas after generating each parameter pose. Empty Slots leaves existing clips untouched.\n" +
             "Option A: click 'Suggest Poses' to generate pose clips from the mouth bones.\n" +
             "Option B: click 'Add Missing Slots' and choose a folder containing .anim pose clips. Matching clips fill empty slots, and animated transforms are added to Mouth Bones.\n" +
             "You can also select several clips in the Project window and click 'Auto Assign'.\n" +
@@ -254,6 +255,13 @@ public class LipsyncGMWindow : EditorWindow
         }
         if (!string.IsNullOrEmpty(report))
             EditorGUILayout.HelpBox(report, MessageType.None);
+
+        bool altHeld = Event.current.alt;
+        if (GUILayout.Button(LipsyncTuneFileIO.LoadButtonContent(target, "Load pose parameters (.lstune)")))
+        {
+            if (altHeld && !string.IsNullOrEmpty(target.loadedTunePath)) pending = CancelTuneLoad;
+            else pending = LoadTune;
+        }
 
         using (new EditorGUILayout.HorizontalScope())
         {
@@ -293,8 +301,15 @@ public class LipsyncGMWindow : EditorWindow
                 EditorGUI.BeginDisabledGroup(!canSuggest);
                 if (GUILayout.Button("✨ Suggest")) pending = () =>
                 {
+                    StopPreview();
                     string msg;
-                    LipSyncPoseSuggester.Generate(target, target.slots[idx].name, true, out msg);
+                    bool ok = LipSyncPoseSuggester.Generate(target, target.slots[idx].name, true, out msg, true);
+                    if (ok && !Application.isPlaying)
+                    {
+                        target.Bake();
+                        var generated = target.slots[idx];
+                        if (generated.clip != null) LipSyncPoseSuggester.PreviewClip(target, generated.clip, generated.sampleTime);
+                    }
                     Notify(msg);
                 };
                 EditorGUI.EndDisabledGroup();
@@ -373,21 +388,20 @@ public class LipsyncGMWindow : EditorWindow
         }
 
         EditorGUILayout.Space(4);
-        EditorGUILayout.LabelField("Audio Sync", EditorStyles.boldLabel);
         EditorGUILayout.PropertyField(so.FindProperty("audioClip"), new GUIContent("Audio Clip (analysis / playback)"));
         EditorGUILayout.PropertyField(so.FindProperty("audioSource"));
-        EditorGUILayout.PropertyField(so.FindProperty("silenceDb"), new GUIContent("Silence Threshold (dB)"));
-        EditorGUILayout.PropertyField(so.FindProperty("minSilence"), new GUIContent("Minimum Silence (s)"));
-        EditorGUILayout.PropertyField(so.FindProperty("loudnessInfluence"), new GUIContent("Mouth Response to Loudness"));
-        EditorGUILayout.PropertyField(so.FindProperty("audioOffset"), new GUIContent("Mouth Lead Time (s)"));
+        DrawResettableFloat("silenceDb", "Silence Threshold (dB)", -38f, true, -60f, -15f, true);
+        DrawResettableFloat("minSilence", "Minimum Silence (s)", 0.14f, true, 0.05f, 0.6f, true);
+        DrawResettableFloat("loudnessInfluence", "Mouth Response to Loudness", 0.5f, true, 0f, 1f, true);
+        DrawResettableFloat("audioOffset", "Mouth Lead Time (s)", 0.03f, true, -0.1f, 0.2f, true);
 
         EditorGUILayout.Space(4);
         EditorGUILayout.LabelField("Smoothing / Fast Speech", EditorStyles.boldLabel);
-        EditorGUILayout.PropertyField(so.FindProperty("fastRate"), new GUIContent("Start Reducing Visemes (syllables/s)"));
-        EditorGUILayout.PropertyField(so.FindProperty("veryFastRate"), new GUIContent("Very Fast Rate (syllables/s)"));
-        EditorGUILayout.PropertyField(so.FindProperty("minKeepRatio"), new GUIContent("Minimum Viseme Ratio"));
-        EditorGUILayout.PropertyField(so.FindProperty("minKeyInterval"), new GUIContent("Minimum Pose Interval (s)"));
-        EditorGUILayout.PropertyField(so.FindProperty("fastAmplitude"), new GUIContent("Fast Speech Pose Strength"));
+        DrawResettableFloat("fastRate", "Start Reducing Visemes (syllables/s)", 5.5f, false, 0f, 0f, false);
+        DrawResettableFloat("veryFastRate", "Very Fast Rate (syllables/s)", 8.5f, false, 0f, 0f, false);
+        DrawResettableFloat("minKeepRatio", "Minimum Viseme Ratio", 0.5f, false, 0.3f, 1f, true);
+        DrawResettableFloat("minKeyInterval", "Minimum Pose Interval (s)", 0.08f, false, 0.04f, 0.3f, true);
+        DrawResettableFloat("fastAmplitude", "Fast Speech Pose Strength", 0.8f, false, 0.4f, 1f, true);
         if (GUILayout.Button("Reanalyze Audio")) pending = () => { target.ClearAudioCache(); target.BuildTimeline(); };
 
         so.ApplyModifiedProperties();
@@ -735,9 +749,75 @@ public class LipsyncGMWindow : EditorWindow
     {
         StopPreview();
         string msg;
-        bool ok = LipSyncPoseSuggester.Generate(target, null, overwrite, out msg);
+        bool ok = LipSyncPoseSuggester.Generate(target, null, overwrite, out msg, true);
         Notify(msg);
         if (ok && !Application.isPlaying) target.Bake();
+    }
+
+    void LoadTune()
+    {
+        if (target == null) return;
+        StopPreview();
+        string path = EditorUtility.OpenFilePanel("Load LipSync Tune", Application.dataPath, "lstune");
+        if (string.IsNullOrEmpty(path)) return;
+
+        string message;
+        bool loaded = LipsyncTuneFileIO.LoadInto(target, path, out message);
+        if (so != null) so.Update();
+        Notify(loaded
+            ? message + " Use a slot's Suggest button or Suggest & Overwrite All to generate poses from these parameters."
+            : message);
+    }
+
+    void CancelTuneLoad()
+    {
+        if (target == null) return;
+        StopPreview();
+        string message;
+        LipsyncTuneFileIO.CancelLoadedTune(target, out message);
+        if (so != null) so.Update();
+        Notify(message);
+    }
+
+    void DrawResettableFloat(string propertyName, string label, float defaultValue, bool reanalyzeAudio,
+                             float minValue, float maxValue, bool useSlider)
+    {
+        SerializedProperty property = so.FindProperty(propertyName);
+        Rect row = EditorGUILayout.GetControlRect();
+        float valueWidth = Mathf.Min(58f, row.width * 0.2f);
+        Rect valueRect = new Rect(row.xMax - valueWidth, row.y, valueWidth, row.height);
+
+        Event current = Event.current;
+        if (current.type == EventType.MouseDown && current.button == 0 && current.alt && valueRect.Contains(current.mousePosition))
+        {
+            current.Use();
+            pending = () => ResetNumericSetting(propertyName, label, defaultValue, reanalyzeAudio);
+        }
+
+        GUIContent content = new GUIContent(label, "Alt-click the value field to reset this setting to its default.");
+        EditorGUI.BeginProperty(row, content, property);
+        EditorGUI.BeginChangeCheck();
+        float value = useSlider
+            ? EditorGUI.Slider(row, content, property.floatValue, minValue, maxValue)
+            : EditorGUI.FloatField(row, content, property.floatValue);
+        if (EditorGUI.EndChangeCheck()) property.floatValue = value;
+        EditorGUI.EndProperty();
+    }
+
+    void ResetNumericSetting(string propertyName, string label, float defaultValue, bool reanalyzeAudio)
+    {
+        if (target == null) return;
+        StopPreview();
+        Undo.RecordObject(target, "Reset " + label);
+        SerializedObject resetObject = new SerializedObject(target);
+        SerializedProperty property = resetObject.FindProperty(propertyName);
+        if (property == null) return;
+        property.floatValue = defaultValue;
+        resetObject.ApplyModifiedProperties();
+        if (reanalyzeAudio) target.ClearAudioCache();
+        target.BuildTimeline();
+        EditorUtility.SetDirty(target);
+        Notify(label + " reset to its default value.");
     }
 
     void ResetMouth()

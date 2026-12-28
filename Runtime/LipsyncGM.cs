@@ -176,6 +176,26 @@ public partial class LipsyncGM : MonoBehaviour
         public float jaw, wide, round, press, fv, smile, tUp, tBack, tTip;
     }
 
+    [Serializable]
+    public class PoseBoneDelta
+    {
+        public string viseme;
+        public Transform bone;
+        public Vector3 positionDelta;
+        public Quaternion rotationDelta = Quaternion.identity;
+    }
+
+    [Serializable]
+    public class LipsyncTuneSnapshot
+    {
+        public GameObject sampleRoot;
+        public Transform mouthRoot;
+        public List<MouthBone> mouthBones = new List<MouthBone>();
+        public SuggestSettings suggest;
+        public List<Transform> lipRing = new List<Transform>();
+        public List<PoseEntry> defaultPose = new List<PoseEntry>();
+    }
+
     public enum Emotion { Neutral, Happy, Sad }
     struct EmoMark { public int wordIndex; public Emotion emo; public float intensity; }
     struct EmoKey { public float time; public float happy; public float sad; }
@@ -194,7 +214,10 @@ public partial class LipsyncGM : MonoBehaviour
     public List<MouthBone> mouthBones = new List<MouthBone>();
     public SuggestSettings suggest = new SuggestSettings();
     [HideInInspector] public List<PoseParams> poseParams = new List<PoseParams>();
+    [HideInInspector] public List<PoseBoneDelta> poseBoneDeltas = new List<PoseBoneDelta>();
     [HideInInspector] public List<Transform> lipRing = new List<Transform>();
+    [HideInInspector] public string loadedTunePath = "";
+    [HideInInspector] public LipsyncTuneSnapshot tuneLoadSnapshot;
 
     [Header("Viseme")]
     public List<VisemeSlot> slots = new List<VisemeSlot>();

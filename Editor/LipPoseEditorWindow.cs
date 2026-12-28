@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Text;
 using UnityEditor;
 using UnityEngine;
 
@@ -8,6 +10,7 @@ public class LipPoseEditorWindow : EditorWindow
     LipsyncGM target;
     int slotIndex;
     LipsyncGM.PoseParams cur = new LipsyncGM.PoseParams();
+    bool useParameterPreview;
 
     bool live = true;
     bool showParams = true;
@@ -57,6 +60,30 @@ public class LipPoseEditorWindow : EditorWindow
             if (Event.current.type == EventType.Repaint) mirror.DrawScene();
         }
         if (showRing) DrawRingOverlay();
+        EventType eventType = Event.current.rawType;
+        if ((eventType == EventType.MouseDrag || eventType == EventType.MouseUp) && ObservedPoseChanged())
+        {
+            BeginRingDrag(false);
+            ringPoseDirty = true;
+        }
+        double now = EditorApplication.timeSinceStartup;
+        if (ringDragActive && eventType == EventType.MouseUp)
+        {
+            ringPoseDirty = false;
+            SyncParamsFromCurrentPose(5, false);
+            ringDragActive = false;
+            if (ringUndoGroup >= 0)
+            {
+                Undo.CollapseUndoOperations(ringUndoGroup);
+                ringUndoGroup = -1;
+            }
+        }
+        else if (ringDragActive && ringPoseDirty && now >= nextRingSyncTime)
+        {
+            ringPoseDirty = false;
+            nextRingSyncTime = now + 0.05;
+            SyncParamsFromCurrentPose(2, false);
+        }
     }
 
     [MenuItem("Tools/Animator/Lipsync GM Pose Editor")]
@@ -82,6 +109,7 @@ public class LipPoseEditorWindow : EditorWindow
     void SetTarget(LipsyncGM t)
     {
         target = t;
+        useParameterPreview = false;
         ringInfo = null;
         picking = false;
         slotIndex = 0;
@@ -116,6 +144,7 @@ public class LipPoseEditorWindow : EditorWindow
         pairA = pairB = 0;
         LoadSlot();
         RebuildRing();
+        CaptureObservedPose();
     }
 
     string SlotName() { return LipSyncPoseSuggester.VisemeNames[slotIndex]; }
@@ -145,7 +174,7 @@ public class LipPoseEditorWindow : EditorWindow
         cur.name = n;
 
         var slot = FindSlot(n);
-        if (slot != null && slot.clip != null)
+        if (slot != null && slot.clip != null && !useParameterPreview)
         {
             LipSyncPoseSuggester.PreviewClip(target, slot.clip, slot.sampleTime);
             status = "Showing saved pose: " + slot.clip.name;
@@ -153,9 +182,12 @@ public class LipPoseEditorWindow : EditorWindow
         else
         {
             LipSyncPoseSuggester.PreviewParams(target, cur);
-            status = "No clip assigned to '" + n + "'. Showing the suggested pose parameters.";
+            status = slot != null && slot.clip != null
+                ? "Showing parameter-based pose for '" + n + "'."
+                : "No clip assigned to '" + n + "'. Showing the suggested pose parameters.";
         }
         CaptureBoneBaseline();
+        CaptureObservedPose();
     }
 
     void CaptureBoneBaseline()
@@ -168,6 +200,47 @@ public class LipPoseEditorWindow : EditorWindow
             baseWorldPos = setBones[boneIndex].position;
             baseWorldRot = setBones[boneIndex].rotation;
         }
+    }
+
+    void CaptureObservedPose()
+    {
+        observedPositions.Clear();
+        observedRotations.Clear();
+        for (int i = 0; i < setBones.Count; i++)
+        {
+            Transform bone = setBones[i];
+            observedPositions.Add(bone != null ? bone.localPosition : Vector3.zero);
+            observedRotations.Add(bone != null ? bone.localRotation : Quaternion.identity);
+        }
+    }
+
+    bool ObservedPoseChanged()
+    {
+        if (observedPositions.Count != setBones.Count || observedRotations.Count != setBones.Count)
+        {
+            CaptureObservedPose();
+            return false;
+        }
+
+        for (int i = 0; i < setBones.Count; i++)
+        {
+            Transform bone = setBones[i];
+            if (bone == null) continue;
+            if ((bone.localPosition - observedPositions[i]).sqrMagnitude > 1e-14f ||
+                Quaternion.Angle(bone.localRotation, observedRotations[i]) > 0.001f)
+                return true;
+        }
+        return false;
+    }
+
+    void BeginRingDrag(bool fromRingHandle)
+    {
+        if (ringDragActive) return;
+        if (fromRingHandle) Undo.IncrementCurrentGroup();
+        ringUndoGroup = Undo.GetCurrentGroup();
+        Undo.SetCurrentGroupName("Move lip ring and match parameters");
+        nextRingSyncTime = 0;
+        ringDragActive = true;
     }
 
     void OnSelectionChange()
@@ -185,10 +258,11 @@ public class LipPoseEditorWindow : EditorWindow
     }
 
 
-    void StoreOverride()
+    void StoreOverride(bool recordUndo = true)
     {
         string n = SlotName();
-        Undo.RecordObject(target, "Edit lip params");
+        if (recordUndo) Undo.RecordObject(target, "Edit lip params");
+        if (target.poseParams == null) target.poseParams = new List<LipsyncGM.PoseParams>();
         var o = target.FindParams(n);
         if (o == null)
         {
@@ -202,9 +276,255 @@ public class LipPoseEditorWindow : EditorWindow
 
     void ApplyParams()
     {
+        useParameterPreview = true;
         LipSyncPoseSuggester.PreviewParams(target, cur);
+        RebuildRing();
         status = "Showing the parameter-based pose (not saved as an .anim clip).";
         CaptureBoneBaseline();
+        CaptureObservedPose();
+    }
+
+    static float ParamValue(LipsyncGM.PoseParams p, int index)
+    {
+        switch (index)
+        {
+            case 0: return p.jaw;
+            case 1: return p.wide;
+            case 2: return p.round;
+            case 3: return p.press;
+            case 4: return p.fv;
+            case 5: return p.smile;
+            case 6: return p.tUp;
+            case 7: return p.tTip;
+            default: return p.tBack;
+        }
+    }
+
+    static void SetParamValue(LipsyncGM.PoseParams p, int index, float value)
+    {
+        switch (index)
+        {
+            case 0: p.jaw = value; break;
+            case 1: p.wide = value; break;
+            case 2: p.round = value; break;
+            case 3: p.press = value; break;
+            case 4: p.fv = value; break;
+            case 5: p.smile = value; break;
+            case 6: p.tUp = value; break;
+            case 7: p.tTip = value; break;
+            default: p.tBack = value; break;
+        }
+    }
+
+    float MeasurePoseError(Vector3[] desiredPos, Quaternion[] desiredRot, float width)
+    {
+        float error = 0f;
+        float widthSquared = Mathf.Max(1e-8f, width * width);
+        int count = Mathf.Min(setBones.Count, desiredPos.Length);
+        for (int i = 0; i < count; i++)
+        {
+            Transform bone = setBones[i];
+            if (bone == null) continue;
+            float positionError = (bone.localPosition - desiredPos[i]).sqrMagnitude / widthSquared;
+            float rotationError = Quaternion.Angle(bone.localRotation, desiredRot[i]) / 90f;
+            error += positionError + 0.06f * rotationError * rotationError;
+        }
+        return count > 0 ? error / count : float.MaxValue;
+    }
+
+    void SyncParamsFromCurrentPose(int passes, bool recordUndo)
+    {
+        if (target == null || setBones.Count == 0) return;
+        if (!recordUndo && ringDragActive)
+            Undo.RecordObject(target, "Move lip ring and match parameters");
+
+        var desiredPos = new Vector3[setBones.Count];
+        var desiredRot = new Quaternion[setBones.Count];
+        for (int i = 0; i < setBones.Count; i++)
+        {
+            if (setBones[i] == null) continue;
+            desiredPos[i] = setBones[i].localPosition;
+            desiredRot[i] = setBones[i].localRotation;
+        }
+
+        Transform[] all = target.GetSampleRoot().GetComponentsInChildren<Transform>(true);
+        var savedPos = new Vector3[all.Length];
+        var savedRot = new Quaternion[all.Length];
+        var savedScale = new Vector3[all.Length];
+        for (int i = 0; i < all.Length; i++)
+        {
+            savedPos[i] = all[i].localPosition;
+            savedRot[i] = all[i].localRotation;
+            savedScale[i] = all[i].localScale;
+        }
+
+        LipsyncGM.PoseParams best = Copy(cur);
+        best.name = SlotName();
+        float bestError = float.MaxValue;
+        float[] low = { 0f, -0.5f, 0f, 0f, 0f, -1.2f, -1f, -0.5f, 0f };
+        float[] high = { 1.2f, 1.2f, 1.2f, 1.2f, 1.2f, 1.2f, 1f, 1.2f, 1.2f };
+        float[] step = { 0.3f, 0.35f, 0.3f, 0.3f, 0.3f, 0.4f, 0.35f, 0.3f, 0.3f };
+
+        try
+        {
+            LipSyncPoseSuggester.PreviewParams(target, best, false);
+            bestError = MeasurePoseError(desiredPos, desiredRot, mouthW);
+
+            for (int pass = 0; pass < passes; pass++)
+            {
+                for (int parameter = 0; parameter < step.Length; parameter++)
+                {
+                    LipsyncGM.PoseParams dimensionBest = Copy(best);
+                    float dimensionError = bestError;
+                    float center = ParamValue(best, parameter);
+                    for (int direction = -1; direction <= 1; direction += 2)
+                    {
+                        var trial = Copy(best);
+                        float value = Mathf.Clamp(center + direction * step[parameter], low[parameter], high[parameter]);
+                        SetParamValue(trial, parameter, value);
+                        LipSyncPoseSuggester.PreviewParams(target, trial, false);
+                        float trialError = MeasurePoseError(desiredPos, desiredRot, mouthW);
+                        if (trialError < dimensionError)
+                        {
+                            dimensionError = trialError;
+                            dimensionBest = trial;
+                        }
+                    }
+                    best = dimensionBest;
+                    bestError = dimensionError;
+                }
+                for (int i = 0; i < step.Length; i++) step[i] *= 0.5f;
+            }
+        }
+        finally
+        {
+            for (int i = 0; i < all.Length; i++)
+            {
+                if (all[i] == null) continue;
+                all[i].localPosition = savedPos[i];
+                all[i].localRotation = savedRot[i];
+                all[i].localScale = savedScale[i];
+            }
+        }
+
+        cur = best;
+        cur.name = SlotName();
+        StoreOverride(recordUndo);
+        CaptureBoneBaseline();
+        RebuildRing();
+        CaptureObservedPose();
+        status = "Matched parameters to the current ring pose (fit error " + bestError.ToString("0.000") + ").";
+        SceneView.RepaintAll();
+        Repaint();
+    }
+
+    void SaveTune()
+    {
+        if (target == null) return;
+        if (!target.HasDefaultPose) target.CaptureDefaultPose();
+        if (target.suggest == null) target.suggest = new LipsyncGM.SuggestSettings();
+        StoreOverride();
+
+        var data = new LipsyncTuneFileData
+        {
+            character = target.name,
+            faceForward = target.suggest.faceForward,
+            maxJawAngle = target.suggest.maxJawAngle,
+            tongueAngle = target.suggest.tongueAngle,
+            amplitude = target.suggest.amplitude
+        };
+        Transform sampleRoot = target.GetSampleRoot().transform;
+        data.sampleRootPath = LipsyncTuneFileIO.RelativePath(sampleRoot, target.transform);
+        data.hasSampleRootPath = !string.IsNullOrEmpty(data.sampleRootPath);
+        data.mouthRootPath = target.mouthRoot != null ? LipsyncTuneFileIO.RelativePath(target.mouthRoot, sampleRoot) : "";
+        bool rigSetupValid = target.mouthBones != null && target.lipRing != null &&
+                             (target.mouthRoot == null || !string.IsNullOrEmpty(data.mouthRootPath));
+        foreach (string name in LipSyncPoseSuggester.VisemeNames)
+            data.poses.Add(Copy(LipSyncPoseSuggester.GetEffectiveParams(target, name)));
+        if (target.mouthBones != null)
+        {
+            foreach (LipsyncGM.MouthBone mouthBone in target.mouthBones)
+            {
+                if (mouthBone == null || mouthBone.bone == null) continue;
+                string bonePath = LipsyncTuneFileIO.RelativePath(mouthBone.bone, sampleRoot);
+                if (string.IsNullOrEmpty(bonePath)) { rigSetupValid = false; continue; }
+                data.mouthBones.Add(new LipsyncTuneBoneData { path = bonePath, role = (int)mouthBone.role });
+            }
+        }
+        if (target.lipRing != null)
+        {
+            foreach (Transform bone in target.lipRing)
+            {
+                string bonePath = LipsyncTuneFileIO.RelativePath(bone, sampleRoot);
+                if (string.IsNullOrEmpty(bonePath)) { rigSetupValid = false; continue; }
+                data.lipRing.Add(bonePath);
+            }
+        }
+        data.hasRigSetup = rigSetupValid;
+        foreach (LipsyncGM.PoseEntry pose in target.defaultPose)
+            data.defaultPose.Add(new LipsyncGM.PoseEntry
+            {
+                path = pose.path,
+                pos = pose.pos,
+                rot = pose.rot,
+                scl = pose.scl
+            });
+        data.boneDeltas = LipsyncTuneFileIO.CaptureBoneDeltas(target, SlotName());
+        data.hasBoneDeltas = data.boneDeltas.Count > 0;
+
+        string defaultName = target.name + "_CustomTune";
+        foreach (char invalid in Path.GetInvalidFileNameChars()) defaultName = defaultName.Replace(invalid, '_');
+        string path = EditorUtility.SaveFilePanelInProject(
+            "Save LipSync Tune", defaultName, "lstune", "Save all custom pose parameters.");
+        if (string.IsNullOrEmpty(path)) return;
+
+        try
+        {
+            string projectRoot = Directory.GetParent(Application.dataPath).FullName;
+            string fullPath = Path.GetFullPath(Path.Combine(projectRoot, path));
+            File.WriteAllText(fullPath, JsonUtility.ToJson(data, true), new UTF8Encoding(false));
+            AssetDatabase.Refresh();
+            status = "Saved custom parameters and " + data.boneDeltas.Count + " per-bone pose deltas to " + path;
+        }
+        catch (Exception e)
+        {
+            status = "Could not save .lstune: " + e.Message;
+            Debug.LogException(e);
+        }
+    }
+
+    void LoadTune()
+    {
+        if (target == null) return;
+        string path = EditorUtility.OpenFilePanel("Load LipSync Tune", Application.dataPath, "lstune");
+        if (string.IsNullOrEmpty(path)) return;
+
+        string message;
+        if (!LipsyncTuneFileIO.LoadInto(target, path, out message))
+        {
+            status = message;
+            Repaint();
+            return;
+        }
+
+        useParameterPreview = true;
+        RefreshAll();
+        status = message;
+        Repaint();
+    }
+
+    void CancelTuneLoad()
+    {
+        if (target == null) return;
+        string message;
+        if (LipsyncTuneFileIO.CancelLoadedTune(target, out message))
+        {
+            useParameterPreview = false;
+            RefreshAll();
+            LipSyncPoseSuggester.ResetToDefault(target);
+        }
+        status = message;
+        Repaint();
     }
 
     void ResetParamsToDefault()
@@ -282,6 +602,7 @@ public class LipPoseEditorWindow : EditorWindow
 
     void ResetAll()
     {
+        useParameterPreview = false;
         LipSyncPoseSuggester.ResetToDefault(target);
         offPos = Vector3.zero;
         offRot = Vector3.zero;
@@ -298,6 +619,12 @@ public class LipPoseEditorWindow : EditorWindow
     readonly List<Transform> newOrder = new List<Transform>();
     bool dragMode = true;
     bool showAxes = true;
+    bool ringPoseDirty;
+    bool ringDragActive;
+    double nextRingSyncTime;
+    int ringUndoGroup = -1;
+    readonly List<Vector3> observedPositions = new List<Vector3>();
+    readonly List<Quaternion> observedRotations = new List<Quaternion>();
 
     static readonly Color RingOrange = new Color(1f, 0.45f, 0.05f, 1f);
     static readonly Color RingBlue = new Color(0.1f, 0.45f, 1f, 1f);
@@ -346,7 +673,6 @@ public class LipPoseEditorWindow : EditorWindow
             DrawRingPickers();
             DrawRingAxes();
         }
-        DrawRingPanel();
     }
 
     void DrawRingWires()
@@ -421,13 +747,14 @@ public class LipPoseEditorWindow : EditorWindow
             return;
         }
 
-        EditorGUI.BeginChangeCheck();
         Vector3 np = Handles.Slider2D(p, ringInfo.fwd, ringInfo.right, ringInfo.up, size, Handles.CircleHandleCap, 0f);
-        if (EditorGUI.EndChangeCheck())
+        if ((np - p).sqrMagnitude > 1e-14f)
         {
+            BeginRingDrag(true);
             Undo.RecordObject(tr, "Move lip bone");
             tr.position = np;
             if (mirrorOn) mirror.ApplyFrom(tr);
+            ringPoseDirty = true;
         }
     }
 
@@ -447,20 +774,34 @@ public class LipPoseEditorWindow : EditorWindow
         Handles.Label(c + ringInfo.fwd * len, "Face Direction");
     }
 
-    void DrawRingPanel()
+    void DrawRingControls()
     {
-        Handles.BeginGUI();
-        GUILayout.BeginArea(new Rect(8f, 8f, 270f, picking ? 150f : 340f), "Lip Ring", GUI.skin.window);
+        string summary = ringInfo == null ? ringMsg : "Lip ring: " + ringInfo.ring.Count + " points" +
+                         (ringInfo.manual ? " (manual order)" : " (automatic)") + (string.IsNullOrEmpty(ringMsg) ? "" : " — " + ringMsg);
+        EditorGUILayout.HelpBox(summary, MessageType.None);
+
+        dragMode = EditorGUILayout.Toggle("Drag yellow markers", dragMode);
+        showAxes = EditorGUILayout.Toggle("Show Face Axes", showAxes);
+
+        using (new EditorGUILayout.HorizontalScope())
+        {
+            if (GUILayout.Button("Refresh Ring")) RebuildRing();
+            if (GUILayout.Button(picking ? "Picking Order…" : "Set Order (Click)"))
+            {
+                picking = true;
+                newOrder.Clear();
+                SceneView.RepaintAll();
+            }
+        }
 
         if (picking)
         {
-            GUILayout.Label("Click the mouth markers in order, starting at any point and continuing around the mouth. Selected markers show their order.",
-                            EditorStyles.wordWrappedMiniLabel);
-            GUILayout.Label("Selected: " + newOrder.Count + " points");
-            using (new GUILayout.HorizontalScope())
+            EditorGUILayout.HelpBox("Click the mouth markers in order around the mouth. Selected markers show their order.", MessageType.Info);
+            EditorGUILayout.LabelField("Selected points", newOrder.Count.ToString());
+            using (new EditorGUILayout.HorizontalScope())
             {
-                GUI.enabled = newOrder.Count >= 3;
-                if (GUILayout.Button("Xong"))
+                EditorGUI.BeginDisabledGroup(newOrder.Count < 3);
+                if (GUILayout.Button("Finish Order"))
                 {
                     Undo.RecordObject(target, "Lip ring order");
                     target.lipRing = new List<Transform>(newOrder);
@@ -469,18 +810,43 @@ public class LipPoseEditorWindow : EditorWindow
                     RebuildRing();
                     ringStatus = "Saved the lip ring order (" + target.lipRing.Count + " points).";
                 }
-                GUI.enabled = true;
-                if (GUILayout.Button("Cancel")) { picking = false; newOrder.Clear(); }
-                if (GUILayout.Button("Clear")) newOrder.Clear();
+                EditorGUI.EndDisabledGroup();
+                if (GUILayout.Button("Cancel Picking")) { picking = false; newOrder.Clear(); SceneView.RepaintAll(); }
+                if (GUILayout.Button("Clear Selection")) { newOrder.Clear(); SceneView.RepaintAll(); }
             }
-            GUILayout.EndArea();
-            Handles.EndGUI();
-            return;
         }
-
-        string summary = ringInfo == null ? ringMsg : "Lip ring: " + ringInfo.ring.Count + " points" +
-                         (ringInfo.manual ? " (manual order)" : " (automatic)") + (string.IsNullOrEmpty(ringMsg) ? "" : " — " + ringMsg);
-        GUILayout.Label(summary, EditorStyles.wordWrappedMiniLabel);
+        else
+        {
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                EditorGUI.BeginDisabledGroup(target.lipRing == null || target.lipRing.Count == 0);
+                if (GUILayout.Button("Clear Manual Order"))
+                {
+                    Undo.RecordObject(target, "Clear lip ring");
+                    target.lipRing.Clear();
+                    EditorUtility.SetDirty(target);
+                    RebuildRing();
+                    ringStatus = "Cleared the manual order. Using automatic order.";
+                }
+                EditorGUI.EndDisabledGroup();
+                if (GUILayout.Button("Detect Face Direction"))
+                {
+                    string message;
+                    LipSyncPoseSuggester.DetectFaceForward(target, out message);
+                    ringStatus = message;
+                    RebuildRing();
+                }
+            }
+            if (GUILayout.Button("Flip Face Direction"))
+            {
+                Undo.RecordObject(target, "Flip face forward");
+                if (target.suggest == null) target.suggest = new LipsyncGM.SuggestSettings();
+                target.suggest.faceForward = -target.suggest.faceForward;
+                EditorUtility.SetDirty(target);
+                RebuildRing();
+                ringStatus = "Flipped the face direction.";
+            }
+        }
 
         if (ringInfo != null && ringInfo.ring.Count > 0)
         {
@@ -490,53 +856,9 @@ public class LipPoseEditorWindow : EditorWindow
                 if (i > 0) sb.Append(" → ");
                 sb.Append(ringInfo.ring[i].name).Append(" [").Append(ringInfo.arcs[i]).Append(']');
             }
-            GUILayout.Label(sb.ToString(), EditorStyles.wordWrappedMiniLabel);
+            EditorGUILayout.LabelField(sb.ToString(), EditorStyles.wordWrappedMiniLabel);
         }
-
-        dragMode = GUILayout.Toggle(dragMode, "Drag yellow markers in the face plane");
-        showAxes = GUILayout.Toggle(showAxes, "Show Face Axes");
-
-        using (new GUILayout.HorizontalScope())
-        {
-            if (GUILayout.Button("Refresh")) RebuildRing();
-            if (GUILayout.Button("Set Order (Click)")) { picking = true; newOrder.Clear(); }
-        }
-        using (new GUILayout.HorizontalScope())
-        {
-            GUI.enabled = target.lipRing != null && target.lipRing.Count > 0;
-            if (GUILayout.Button("Clear Manual Order"))
-            {
-                Undo.RecordObject(target, "Clear lip ring");
-                target.lipRing.Clear();
-                EditorUtility.SetDirty(target);
-                RebuildRing();
-                ringStatus = "Cleared the manual order. Using automatic order.";
-            }
-            GUI.enabled = true;
-            if (GUILayout.Button("Hide")) { showRing = false; Repaint(); }
-        }
-        using (new GUILayout.HorizontalScope())
-        {
-            if (GUILayout.Button("Detect Face Direction"))
-            {
-                string m;
-                LipSyncPoseSuggester.DetectFaceForward(target, out m);
-                ringStatus = m;
-                RebuildRing();
-            }
-            if (GUILayout.Button("Flip Face Direction"))
-            {
-                Undo.RecordObject(target, "Flip face forward");
-                target.suggest.faceForward = -target.suggest.faceForward;
-                EditorUtility.SetDirty(target);
-                RebuildRing();
-                ringStatus = "Flipped the face direction.";
-            }
-        }
-        if (!string.IsNullOrEmpty(ringStatus)) GUILayout.Label(ringStatus, EditorStyles.wordWrappedMiniLabel);
-
-        GUILayout.EndArea();
-        Handles.EndGUI();
+        if (!string.IsNullOrEmpty(ringStatus)) EditorGUILayout.HelpBox(ringStatus, MessageType.None);
     }
 
 
@@ -646,9 +968,11 @@ public class LipPoseEditorWindow : EditorWindow
                 pending = () =>
                 {
                     var s = FindSlot(SlotName());
+                    useParameterPreview = false;
                     LipSyncPoseSuggester.PreviewClip(target, s.clip, s.sampleTime);
                     status = "Showing saved pose: " + s.clip.name;
                     CaptureBoneBaseline();
+                    CaptureObservedPose();
                 };
             EditorGUI.EndDisabledGroup();
             if (GUILayout.Button("✨ Use Parameters")) pending = ApplyParams;
@@ -679,8 +1003,17 @@ public class LipPoseEditorWindow : EditorWindow
                 if (GUILayout.Button("Apply Parameters")) pending = () => { StoreOverride(); ApplyParams(); };
                 if (GUILayout.Button("Reset to Script Defaults")) pending = ResetParamsToDefault;
             }
-            EditorGUILayout.HelpBox("Parameters are saved per viseme and used by future pose suggestions. " +
-                                    "Moving a slider rebuilds the pose from the default pose and clears manual bone adjustments.", MessageType.None);
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                if (GUILayout.Button("Save .lstune")) pending = SaveTune;
+                bool altHeld = Event.current.alt;
+                if (GUILayout.Button(LipsyncTuneFileIO.LoadButtonContent(target, "Load .lstune")))
+                {
+                    if (altHeld && !string.IsNullOrEmpty(target.loadedTunePath)) pending = CancelTuneLoad;
+                    else pending = LoadTune;
+                }
+            }
+            EditorGUILayout.HelpBox(".lstune stores every viseme's parameters and per-bone position/rotation deltas. Moving a yellow ring marker or mouth bone updates parameters in real time; changing parameters previews the tuned pose.", MessageType.None);
         }
 
         EditorGUILayout.Space(6);
@@ -689,8 +1022,8 @@ public class LipPoseEditorWindow : EditorWindow
         {
             bool nv = GUILayout.Toggle(showRing, showRing ? "◎ Ring and Picker Visible" : "◎ Show Ring and Picker", "Button", GUILayout.Height(24));
             if (nv != showRing) { showRing = nv; SceneView.RepaintAll(); }
-            if (GUILayout.Button("Refresh Ring", GUILayout.Width(110))) pending = RebuildRing;
         }
+        DrawRingControls();
 
         DrawMirrorGUI();
 

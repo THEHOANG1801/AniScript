@@ -703,8 +703,21 @@ public static class LipSyncPoseSuggester
         return slot;
     }
 
-    public static bool Generate(LipsyncGM ls, string only, bool overwrite, out string msg)
+    public static bool Generate(LipsyncGM ls, string only, bool overwrite, out string msg, bool resetParamsToDefaultsWhenTuneNotLoaded = false)
     {
+        if (resetParamsToDefaultsWhenTuneNotLoaded && ls != null && string.IsNullOrEmpty(ls.loadedTunePath))
+        {
+            bool hasOverrides = (ls.poseParams != null && ls.poseParams.Count > 0) ||
+                                (ls.poseBoneDeltas != null && ls.poseBoneDeltas.Count > 0);
+            if (hasOverrides)
+            {
+                Undo.RecordObject(ls, "Reset suggestion parameters to defaults");
+                ls.poseParams = new List<LipsyncGM.PoseParams>();
+                ls.poseBoneDeltas = new List<LipsyncGM.PoseBoneDelta>();
+                EditorUtility.SetDirty(ls);
+            }
+        }
+
         string err;
         Frame f = BuildFrame(ls, out err);
         if (f == null) { msg = err; return false; }
@@ -725,6 +738,7 @@ public static class LipSyncPoseSuggester
             for (int v = 0; v < nv; v++)
             {
                 ApplyViseme(f, ls, Params(VisemeNames[v], ls));
+                ApplyTuneBoneDeltas(ls, VisemeNames[v]);
                 pos[v] = new Vector3[nb];
                 rot[v] = new Quaternion[nb];
                 for (int b = 0; b < nb; b++)
@@ -789,7 +803,9 @@ public static class LipSyncPoseSuggester
 
         AssetDatabase.SaveAssets();
         EditorUtility.SetDirty(ls);
-        msg = "Generated " + made + " .anim poses for " + active.Count + " bones in " + folder;
+        msg = made == 0 && only == null && !overwrite
+            ? "No empty pose slots were found; existing clips were kept. Use 'Suggest & Overwrite All' to regenerate poses from the current parameters."
+            : "Generated " + made + " .anim poses for " + active.Count + " bones in " + folder;
         return true;
     }
 
@@ -860,12 +876,29 @@ public static class LipSyncPoseSuggester
 
     public static void PreviewParams(LipsyncGM ls, LipsyncGM.PoseParams pp)
     {
+        PreviewParams(ls, pp, true);
+    }
+
+    public static void PreviewParams(LipsyncGM ls, LipsyncGM.PoseParams pp, bool repaint)
+    {
         if (!ls.HasDefaultPose) ls.CaptureDefaultPose();
         string err;
         Frame f = BuildFrame(ls, out err);
         if (f == null) return;
         ApplyViseme(f, ls, ToP(pp));
-        SceneView.RepaintAll();
+        ApplyTuneBoneDeltas(ls, pp.name);
+        if (repaint) SceneView.RepaintAll();
+    }
+
+    static void ApplyTuneBoneDeltas(LipsyncGM ls, string viseme)
+    {
+        if (ls == null || string.IsNullOrEmpty(viseme) || ls.poseBoneDeltas == null) return;
+        foreach (LipsyncGM.PoseBoneDelta delta in ls.poseBoneDeltas)
+        {
+            if (delta == null || delta.bone == null || delta.viseme != viseme) continue;
+            delta.bone.localPosition += delta.positionDelta;
+            delta.bone.localRotation = delta.rotationDelta * delta.bone.localRotation;
+        }
     }
 
     public static bool GetFrameInfo(LipsyncGM ls, bool restoreDefault, out Vector3 right, out Vector3 up, out Vector3 fwd, out float width)
