@@ -86,7 +86,7 @@ public class LipPoseEditorWindow : EditorWindow
         }
     }
 
-    [MenuItem("Tools/Animator/Lipsync GM Pose Editor")]
+    [MenuItem("Tools/Lipsync GM/Lipsync GM Pose Editor", false, 20)]
     static void Menu()
     {
         var w = GetWindow<LipPoseEditorWindow>("Lipsync GM Pose Editor");

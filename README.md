@@ -34,6 +34,6 @@ Alternatively, use Unity Package Manager's **Add package from disk...** and sele
 
 ## Use
 
-Add `LipsyncGM` to a character GameObject and configure its viseme slots and mouth bones. The package's editor utilities are available under **Tools > Lipsync GM** and in the component inspector. Runtime scripts are in `Runtime/`; Unity-only editor tools are in `Editor/`.
+Add `LipsyncGM` to a character GameObject and configure its viseme slots and mouth bones. The package's editor windows are available under **Tools > Lipsync GM**: **Lipsync GM**, **Lipsync GM Pose Editor**, and **LStime Generator**. Other editor utilities are available in the component inspector. Runtime scripts are in `Runtime/`; Unity-only editor tools are in `Editor/`.
 
 The runtime component types are `LipsyncGM` and `LipsyncGM_input`, available to scripts in the consuming project after Unity resolves the package.
