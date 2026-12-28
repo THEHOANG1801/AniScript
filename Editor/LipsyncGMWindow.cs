@@ -25,7 +25,7 @@ public class LipsyncGMWindow : EditorWindow
     Action pending;
     string openingPrefabPath;
 
-    [MenuItem("Tools/Lipsync GM/Lipsync GM", false, 10)]
+    [MenuItem("Tools/Animator/Lipsync GM/Lipsync GM", false, 10)]
     static void Open()
     {
         var w = GetWindow<LipsyncGMWindow>("Lipsync GM");

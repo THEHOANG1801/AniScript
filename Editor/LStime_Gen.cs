@@ -16,7 +16,7 @@ public class LStime_Gen : EditorWindow
     Vector2 textScroll;
     string statusMessage = "";
 
-    [MenuItem("Tools/Lipsync GM/LStime Generator", false, 30)]
+    [MenuItem("Tools/Animator/Lipsync GM/LStime Generator", false, 30)]
     static void OpenWindow()
     {
         LipsyncGM selected = Selection.activeGameObject != null
