@@ -36,4 +36,6 @@ Alternatively, use Unity Package Manager's **Add package from disk...** and sele
 
 Add `LipsyncGM` to a character GameObject and configure its viseme slots and mouth bones. The package's editor windows are available under **Tools > Animator > Lipsync GM**: **Lipsync GM**, **Lipsync GM Pose Editor**, and **LStime Generator**. Other editor utilities are available in the component inspector. Runtime scripts are in `Runtime/`; Unity-only editor tools are in `Editor/`.
 
+In the **Lipsync GM** window, use **Export Visemes to BlendShapeManager** to export the base pose and populated viseme slots as OBJ files, then load them into the matching `PuppetFace.BlendShapeManager` for each affected `SkinnedMeshRenderer`. The export also maps PuppetFace phonemes to matching viseme names and clears stale per-cue blendshape indices. Assign the renderer to the manager's `Skin` field first. The FBX blendshape exporter is also available from the `LipsyncGM` component context menu when Unity's **FBX Exporter** package is installed.
+
 The runtime component types are `LipsyncGM` and `LipsyncGM_input`, available to scripts in the consuming project after Unity resolves the package.

@@ -326,6 +326,16 @@ public class LipsyncGMWindow : EditorWindow
         showAdvanced = EditorGUILayout.Foldout(showAdvanced, "Slot Details (auto-assign keywords, clip sample time)", true);
         if (showAdvanced) EditorGUILayout.PropertyField(slotsProp, true);
 
+        EditorGUILayout.Space(4);
+        EditorGUILayout.LabelField("Export Visemes to BlendShapeManager", EditorStyles.boldLabel);
+        EditorGUILayout.HelpBox(
+            "Exports each populated viseme slot as OBJ, imports it into the matching PuppetFace.BlendShapeManager, then maps PuppetFace phonemes to matching blendshape names and clears stale per-cue indices.",
+            MessageType.None);
+        EditorGUI.BeginDisabledGroup(Application.isPlaying);
+        if (GUILayout.Button("Export Visemes to BlendShapeManager", GUILayout.Height(26)))
+            pending = () => LipSyncPoseSuggester.ExportVisemesToBlendShapeManagerDialog(target);
+        EditorGUI.EndDisabledGroup();
+
         using (new EditorGUILayout.HorizontalScope())
         {
             if (GUILayout.Button("Auto Assign Selected .anim Clips")) pending = AutoAssign;

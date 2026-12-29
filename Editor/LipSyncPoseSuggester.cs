@@ -1,5 +1,9 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
 using UnityEditor;
@@ -1064,5 +1068,669 @@ public static class LipSyncPoseSuggester
         Undo.RecordObjects(root.GetComponentsInChildren<Transform>(true), "Reset lip pose");
         if (ls.RestoreDefaultPose() == 0) ls.ResetPose();
         SceneView.RepaintAll();
+    }
+
+    // ───────────── Export viseme meshes (blendshape targets) ─────────────
+
+    [MenuItem("CONTEXT/LipsyncGM/Export Viseme Meshes (.obj)")]
+    static void MenuExportObj(MenuCommand cmd) { RunExport((LipsyncGM)cmd.context, true); }
+
+    [MenuItem("CONTEXT/LipsyncGM/Export Viseme Meshes (.asset)")]
+    static void MenuExportAsset(MenuCommand cmd) { RunExport((LipsyncGM)cmd.context, false); }
+
+    [MenuItem("CONTEXT/LipsyncGM/Export Viseme Blendshapes (.fbx)")]
+    static void MenuExportBlendshapes(MenuCommand cmd) { ExportVisemeBlendshapesDialog((LipsyncGM)cmd.context); }
+
+    public static void ExportVisemeBlendshapesDialog(LipsyncGM ls)
+    {
+        if (ls == null) return;
+        string folder = EditorUtility.SaveFolderPanel("Export Viseme Blendshapes", Application.dataPath, "");
+        if (string.IsNullOrEmpty(folder)) return;
+
+        string msg;
+        if (ExportVisemeBlendshapes(ls, folder, out msg)) Debug.Log(msg, ls);
+        else Debug.LogError(msg, ls);
+    }
+
+    public static void ExportVisemesToBlendShapeManagerDialog(LipsyncGM ls)
+    {
+        if (ls == null) return;
+        string msg;
+        if (ExportVisemesToBlendShapeManager(ls, out msg)) Debug.Log(msg, ls);
+        else Debug.LogError(msg, ls);
+    }
+
+    static bool ExportVisemesToBlendShapeManager(LipsyncGM ls, out string msg)
+    {
+        List<string> baseFiles;
+        List<SkinnedMeshRenderer> renderers;
+        if (!ExportVisemeMeshes(ls, true, out msg, out baseFiles, out renderers)) return false;
+
+        int loaded = 0;
+        int linked = 0;
+        var failures = new List<string>();
+        for (int i = 0; i < baseFiles.Count; i++)
+        {
+            MonoBehaviour manager = FindBlendShapeManager(ls.GetSampleRoot(), renderers[i]);
+            if (manager == null)
+            {
+                failures.Add(renderers[i].name + " (no matching PuppetFace.BlendShapeManager)");
+                continue;
+            }
+
+            MethodInfo load = manager.GetType().GetMethod("LoadLipSyncBlendShapes", BindingFlags.Instance | BindingFlags.Public,
+                null, new[] { typeof(string) }, null);
+            if (load == null)
+            {
+                failures.Add(renderers[i].name + " (BlendShapeManager has no LoadLipSyncBlendShapes method)");
+                continue;
+            }
+
+            try
+            {
+                Undo.RecordObject(manager, "Import lip-sync blendshapes");
+                if (load.Invoke(manager, new object[] { baseFiles[i] }) is bool result && result)
+                {
+                    loaded++;
+                    string mappingMessage;
+                    if (BindPuppetFaceLipSync(ls.GetSampleRoot(), renderers[i], out mappingMessage))
+                        linked++;
+                    else
+                        failures.Add(renderers[i].name + " (blendshapes imported, but " + mappingMessage + ")");
+                }
+                else
+                    failures.Add(renderers[i].name + " (BlendShapeManager rejected the exported poses)");
+            }
+            catch (Exception e)
+            {
+                Exception cause = e is TargetInvocationException && e.InnerException != null ? e.InnerException : e;
+                failures.Add(renderers[i].name + " (" + cause.Message + ")");
+            }
+        }
+
+        msg = "Imported blendshapes into " + loaded + " of " + baseFiles.Count +
+              " BlendShapeManager component(s), and linked PuppetFace LipSync on " + linked + ".";
+        if (failures.Count > 0)
+            msg += " Exported OBJ files are available, but these meshes were not applied: " + string.Join("; ", failures.ToArray());
+        return linked == baseFiles.Count;
+    }
+
+    static bool BindPuppetFaceLipSync(GameObject root, SkinnedMeshRenderer renderer, out string message)
+    {
+        MonoBehaviour lipSync = null;
+        foreach (MonoBehaviour component in root.GetComponentsInChildren<MonoBehaviour>(true))
+        {
+            if (component == null || component.GetType().FullName != "PuppetFace.LipSync") continue;
+            FieldInfo skinField = component.GetType().GetField("Skin", BindingFlags.Instance | BindingFlags.Public);
+            if (skinField == null) continue;
+            SkinnedMeshRenderer skin = skinField.GetValue(component) as SkinnedMeshRenderer;
+            if (skin == renderer || (skin == null && component.gameObject == renderer.gameObject))
+            {
+                lipSync = component;
+                break;
+            }
+        }
+
+        if (lipSync == null)
+        {
+            message = "no matching PuppetFace.LipSync component was found";
+            return false;
+        }
+
+        FieldInfo indexesField = lipSync.GetType().GetField("BlendShapeIndexes", BindingFlags.Instance | BindingFlags.Public);
+        if (indexesField == null)
+        {
+            message = "PuppetFace.LipSync has no BlendShapeIndexes field";
+            return false;
+        }
+
+        string[][] aliases =
+        {
+            new[] { "MBP", "BMP" },
+            new[] { "etc", "DTNL" },
+            new[] { "E" },
+            new[] { "AI", "I", "A" },
+            new[] { "O" },
+            new[] { "U" },
+            new[] { "FV" },
+            new[] { "L", "DTNL", "I" },
+            new[] { "rest", "Rest" }
+        };
+        var indexes = new int[aliases.Length];
+        for (int phoneme = 0; phoneme < aliases.Length; phoneme++)
+        {
+            indexes[phoneme] = FindBlendShapeIndex(renderer.sharedMesh, aliases[phoneme]);
+            if (indexes[phoneme] < 0)
+            {
+                message = "could not match PuppetFace phoneme " + (phoneme == 8 ? "X" : (char)('A' + phoneme)) +
+                          " to a blendshape (tried " + string.Join(", ", aliases[phoneme]) + ")";
+                return false;
+            }
+        }
+
+        indexesField.SetValue(lipSync, indexes);
+        ResetFaceShapeBlendShapeOverrides(lipSync);
+        EditorUtility.SetDirty(lipSync);
+        if (PrefabUtility.IsPartOfPrefabInstance(lipSync))
+            PrefabUtility.RecordPrefabInstancePropertyModifications(lipSync);
+        message = null;
+        return true;
+    }
+
+    static int FindBlendShapeIndex(Mesh mesh, string[] names)
+    {
+        if (mesh == null) return -1;
+        foreach (string name in names)
+            for (int index = 0; index < mesh.blendShapeCount; index++)
+                if (string.Equals(mesh.GetBlendShapeName(index), name, StringComparison.OrdinalIgnoreCase))
+                    return index;
+        return -1;
+    }
+
+    static void ResetFaceShapeBlendShapeOverrides(MonoBehaviour lipSync)
+    {
+        FieldInfo shapesField = lipSync.GetType().GetField("FaceShapes", BindingFlags.Instance | BindingFlags.Public);
+        IList shapes = shapesField != null ? shapesField.GetValue(lipSync) as IList : null;
+        if (shapes == null) return;
+
+        foreach (object shapeSet in shapes)
+        {
+            if (shapeSet == null) continue;
+            FieldInfo cuesField = shapeSet.GetType().GetField("faceShapes", BindingFlags.Instance | BindingFlags.Public);
+            IList cues = cuesField != null ? cuesField.GetValue(shapeSet) as IList : null;
+            if (cues == null) continue;
+            foreach (object cue in cues)
+            {
+                if (cue == null) continue;
+                FieldInfo indexField = cue.GetType().GetField("blendShapeIndex", BindingFlags.Instance | BindingFlags.Public);
+                if (indexField != null) indexField.SetValue(cue, -1);
+            }
+        }
+    }
+
+    static MonoBehaviour FindBlendShapeManager(GameObject root, SkinnedMeshRenderer renderer)
+    {
+        foreach (MonoBehaviour component in root.GetComponentsInChildren<MonoBehaviour>(true))
+        {
+            if (component == null || component.GetType().FullName != "PuppetFace.BlendShapeManager") continue;
+            FieldInfo skinField = component.GetType().GetField("Skin", BindingFlags.Instance | BindingFlags.Public);
+            if (skinField == null) continue;
+            SkinnedMeshRenderer skin = skinField.GetValue(component) as SkinnedMeshRenderer;
+            if (skin == renderer || (skin == null && component.gameObject == renderer.gameObject)) return component;
+        }
+        return null;
+    }
+
+    public static bool ExportVisemeBlendshapes(LipsyncGM ls, string folder, out string msg)
+    {
+        if (ls == null) { msg = "No LipsyncGM component was provided."; return false; }
+        if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder))
+        { msg = "Choose an existing output folder."; return false; }
+
+        MethodInfo exportMethod = FindFbxExportMethod();
+        if (exportMethod == null)
+        {
+            msg = "Unity FBX Exporter is not installed. Install the Unity FBX Exporter package, then export again.";
+            return false;
+        }
+
+        GameObject root = ls.GetSampleRoot();
+        var renderers = new List<SkinnedMeshRenderer>();
+        foreach (var renderer in root.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+            if (renderer.sharedMesh != null) renderers.Add(renderer);
+        if (renderers.Count == 0) { msg = "No SkinnedMeshRenderer found under " + root.name + "."; return false; }
+
+        var slots = new List<LipsyncGM.VisemeSlot>();
+        var skippedSlots = new List<string>();
+        if (ls.slots == null) { msg = "No viseme slots are configured."; return false; }
+        foreach (var slot in ls.slots)
+        {
+            if (slot != null && slot.clip != null) slots.Add(slot);
+            else if (slot != null) skippedSlots.Add(slot.name);
+        }
+        if (slots.Count == 0) { msg = "No viseme slot has a clip. Generate or save the poses first."; return false; }
+
+        Transform[] all = root.GetComponentsInChildren<Transform>(true);
+        var currentPos = new Vector3[all.Length];
+        var currentRot = new Quaternion[all.Length];
+        var currentScale = new Vector3[all.Length];
+        CaptureAll(all, currentPos, currentRot, currentScale);
+        var currentBlendshapeWeights = new float[renderers.Count][];
+        for (int rendererIndex = 0; rendererIndex < renderers.Count; rendererIndex++)
+        {
+            Mesh sharedMesh = renderers[rendererIndex].sharedMesh;
+            currentBlendshapeWeights[rendererIndex] = new float[sharedMesh.blendShapeCount];
+            for (int shape = 0; shape < sharedMesh.blendShapeCount; shape++)
+                currentBlendshapeWeights[rendererIndex][shape] = renderers[rendererIndex].GetBlendShapeWeight(shape);
+        }
+
+        var baseMeshes = new Mesh[renderers.Count];
+        var posedMeshes = new Mesh[slots.Count, renderers.Count];
+        try
+        {
+            if (ls.HasDefaultPose) ls.RestoreDefaultPose();
+            var basePos = new Vector3[all.Length];
+            var baseRot = new Quaternion[all.Length];
+            var baseScale = new Vector3[all.Length];
+            CaptureAll(all, basePos, baseRot, baseScale);
+
+            for (int rendererIndex = 0; rendererIndex < renderers.Count; rendererIndex++)
+                baseMeshes[rendererIndex] = BakeBlendshape(renderers[rendererIndex]);
+
+            for (int slotIndex = 0; slotIndex < slots.Count; slotIndex++)
+            {
+                RestoreAll(all, basePos, baseRot, baseScale);
+                RestoreBlendshapeWeights(renderers, currentBlendshapeWeights);
+                slots[slotIndex].clip.SampleAnimation(root, slots[slotIndex].sampleTime);
+                for (int rendererIndex = 0; rendererIndex < renderers.Count; rendererIndex++)
+                    posedMeshes[slotIndex, rendererIndex] = BakeBlendshape(renderers[rendererIndex]);
+            }
+        }
+        catch (Exception e)
+        {
+            DestroyMeshes(baseMeshes, posedMeshes);
+            msg = "Could not bake the viseme meshes: " + e.Message;
+            return false;
+        }
+        finally
+        {
+            RestoreAll(all, currentPos, currentRot, currentScale);
+            RestoreBlendshapeWeights(renderers, currentBlendshapeWeights);
+            SceneView.RepaintAll();
+        }
+
+        var affected = new List<int>();
+        for (int rendererIndex = 0; rendererIndex < renderers.Count; rendererIndex++)
+        {
+            for (int slotIndex = 0; slotIndex < slots.Count; slotIndex++)
+                if (Differs(baseMeshes[rendererIndex], posedMeshes[slotIndex, rendererIndex]))
+                { affected.Add(rendererIndex); break; }
+        }
+        if (affected.Count == 0)
+        {
+            DestroyMeshes(baseMeshes, posedMeshes);
+            msg = "No mesh is deformed by the viseme clips. Check the clips and skin weights.";
+            return false;
+        }
+
+        var paths = new List<string>();
+        var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (int rendererIndex in affected)
+        {
+            string name = CharName(ls);
+            if (affected.Count > 1) name += "_" + SafeName(renderers[rendererIndex].name);
+            string uniqueName = name;
+            for (int suffix = 2; !usedNames.Add(uniqueName); suffix++) uniqueName = name + "_" + suffix;
+            paths.Add(Path.Combine(folder, uniqueName + "_Visemes.fbx"));
+        }
+
+        bool overwrite = false;
+        foreach (string path in paths)
+            if (File.Exists(path)) { overwrite = true; break; }
+        if (overwrite && !EditorUtility.DisplayDialog("Overwrite FBX files?",
+                "One or more output files already exist. Replace them?", "Replace", "Cancel"))
+        {
+            DestroyMeshes(baseMeshes, posedMeshes);
+            msg = "Export cancelled.";
+            return false;
+        }
+
+        int exported = 0;
+        try
+        {
+            for (int i = 0; i < affected.Count; i++)
+            {
+                int rendererIndex = affected[i];
+                Mesh blendshapeMesh = CreateBlendshapeMesh(baseMeshes[rendererIndex], posedMeshes,
+                    rendererIndex, slots, out List<string> omitted);
+                if (blendshapeMesh == null)
+                    throw new InvalidOperationException("Could not create blendshapes for " + renderers[rendererIndex].name + ".");
+
+                GameObject exportRoot = new GameObject(blendshapeMesh.name);
+                try
+                {
+                    exportRoot.transform.position = renderers[rendererIndex].transform.position;
+                    exportRoot.transform.rotation = renderers[rendererIndex].transform.rotation;
+                    exportRoot.transform.localScale = renderers[rendererIndex].transform.lossyScale;
+                    var exportRenderer = exportRoot.AddComponent<SkinnedMeshRenderer>();
+                    exportRenderer.sharedMesh = blendshapeMesh;
+                    exportRenderer.sharedMaterials = renderers[rendererIndex].sharedMaterials;
+                    exportMethod.Invoke(null, new object[] { paths[i], exportRoot });
+                    exported++;
+                    if (omitted.Count > 0) skippedSlots.AddRange(omitted);
+                }
+                finally
+                {
+                    UnityEngine.Object.DestroyImmediate(exportRoot);
+                    UnityEngine.Object.DestroyImmediate(blendshapeMesh);
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            Exception cause = e is TargetInvocationException && e.InnerException != null ? e.InnerException : e;
+            msg = "FBX export failed after " + exported + " file(s): " + cause.Message;
+            DestroyMeshes(baseMeshes, posedMeshes);
+            return false;
+        }
+
+        DestroyMeshes(baseMeshes, posedMeshes);
+        if (paths.Exists(File.Exists)) AssetDatabase.Refresh();
+        msg = "Exported " + exported + " FBX file(s) with viseme blendshapes to " + folder +
+              (skippedSlots.Count > 0 ? ". Skipped empty or non-deforming slots: " + string.Join(", ", skippedSlots.ToArray()) : "");
+        return true;
+    }
+
+    static MethodInfo FindFbxExportMethod()
+    {
+        foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            Type exporter = assembly.GetType("UnityEditor.Formats.Fbx.Exporter.ModelExporter");
+            if (exporter == null) continue;
+            foreach (MethodInfo method in exporter.GetMethods(BindingFlags.Public | BindingFlags.Static))
+            {
+                if (method.Name != "ExportObject") continue;
+                ParameterInfo[] parameters = method.GetParameters();
+                if (parameters.Length == 2 && parameters[0].ParameterType == typeof(string) &&
+                    parameters[1].ParameterType.IsAssignableFrom(typeof(GameObject))) return method;
+            }
+        }
+        return null;
+    }
+
+    static Mesh CreateBlendshapeMesh(Mesh baseMesh, Mesh[,] posedMeshes, int rendererIndex,
+                                      List<LipsyncGM.VisemeSlot> slots, out List<string> omitted)
+    {
+        omitted = new List<string>();
+        var mesh = new Mesh();
+        EditorUtility.CopySerialized(baseMesh, mesh);
+        mesh.name = SafeName(baseMesh.name) + "_Visemes";
+        Vector3[] baseVertices = baseMesh.vertices;
+        Vector3[] baseNormals = baseMesh.normals;
+        Vector3[] baseTangents = ToVector3(baseMesh.tangents);
+        var shapeNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        try
+        {
+            for (int slotIndex = 0; slotIndex < slots.Count; slotIndex++)
+            {
+                Mesh posed = posedMeshes[slotIndex, rendererIndex];
+                if (!Differs(baseMesh, posed)) { omitted.Add(slots[slotIndex].name); continue; }
+                Vector3[] vertices = posed.vertices;
+                Vector3[] normals = posed.normals;
+                Vector3[] tangents = ToVector3(posed.tangents);
+                if (vertices.Length != baseVertices.Length)
+                    throw new InvalidOperationException("A viseme changed the mesh vertex count.");
+                if (baseNormals.Length != baseVertices.Length) baseNormals = new Vector3[baseVertices.Length];
+                if (normals.Length != baseVertices.Length) normals = new Vector3[baseVertices.Length];
+                if (baseTangents.Length != baseVertices.Length) baseTangents = new Vector3[baseVertices.Length];
+                if (tangents.Length != baseVertices.Length) tangents = new Vector3[baseVertices.Length];
+
+                var deltaVertices = new Vector3[baseVertices.Length];
+                var deltaNormals = new Vector3[baseVertices.Length];
+                var deltaTangents = new Vector3[baseVertices.Length];
+                for (int vertex = 0; vertex < baseVertices.Length; vertex++)
+                {
+                    deltaVertices[vertex] = vertices[vertex] - baseVertices[vertex];
+                    deltaNormals[vertex] = normals[vertex] - baseNormals[vertex];
+                    deltaTangents[vertex] = tangents[vertex] - baseTangents[vertex];
+                }
+
+                string name = SafeName(slots[slotIndex].name ?? "");
+                if (string.IsNullOrEmpty(name)) name = "Viseme";
+                string uniqueName = name;
+                for (int suffix = 2; !shapeNames.Add(uniqueName); suffix++) uniqueName = name + "_" + suffix;
+                mesh.AddBlendShapeFrame(uniqueName, 100f, deltaVertices, deltaNormals, deltaTangents);
+            }
+            mesh.RecalculateBounds();
+            return mesh;
+        }
+        catch
+        {
+            UnityEngine.Object.DestroyImmediate(mesh);
+            throw;
+        }
+    }
+
+    static Mesh BakeBlendshape(SkinnedMeshRenderer renderer)
+    {
+        var mesh = new Mesh();
+        try
+        {
+            renderer.BakeMesh(mesh, false);
+            mesh.RecalculateBounds();
+            return mesh;
+        }
+        catch
+        {
+            UnityEngine.Object.DestroyImmediate(mesh);
+            throw;
+        }
+    }
+
+    static void RestoreBlendshapeWeights(List<SkinnedMeshRenderer> renderers, float[][] weights)
+    {
+        for (int rendererIndex = 0; rendererIndex < renderers.Count; rendererIndex++)
+        {
+            SkinnedMeshRenderer renderer = renderers[rendererIndex];
+            if (renderer == null || renderer.sharedMesh == null) continue;
+            int count = Mathf.Min(renderer.sharedMesh.blendShapeCount, weights[rendererIndex].Length);
+            for (int shape = 0; shape < count; shape++)
+                renderer.SetBlendShapeWeight(shape, weights[rendererIndex][shape]);
+        }
+    }
+
+    static Vector3[] ToVector3(Vector4[] values)
+    {
+        var result = new Vector3[values.Length];
+        for (int i = 0; i < values.Length; i++) result[i] = new Vector3(values[i].x, values[i].y, values[i].z);
+        return result;
+    }
+
+    static void DestroyMeshes(Mesh[] baseMeshes, Mesh[,] posedMeshes)
+    {
+        foreach (Mesh mesh in baseMeshes)
+            if (mesh != null) UnityEngine.Object.DestroyImmediate(mesh);
+        foreach (Mesh mesh in posedMeshes)
+            if (mesh != null) UnityEngine.Object.DestroyImmediate(mesh);
+    }
+
+    static void RunExport(LipsyncGM ls, bool asObj)
+    {
+        string msg;
+        if (ExportVisemeMeshes(ls, asObj, out msg)) Debug.Log(msg, ls);
+        else Debug.LogError(msg, ls);
+    }
+
+    // One mesh file per viseme slot (and per affected SkinnedMeshRenderer), plus a "Base" mesh.
+    public static bool ExportVisemeMeshes(LipsyncGM ls, bool asObj, out string msg)
+    {
+        List<string> baseFiles;
+        List<SkinnedMeshRenderer> renderers;
+        return ExportVisemeMeshes(ls, asObj, out msg, out baseFiles, out renderers);
+    }
+
+    static bool ExportVisemeMeshes(LipsyncGM ls, bool asObj, out string msg,
+                                    out List<string> baseFiles, out List<SkinnedMeshRenderer> baseRenderers)
+    {
+        baseFiles = new List<string>();
+        baseRenderers = new List<SkinnedMeshRenderer>();
+        GameObject root = ls.GetSampleRoot();
+        var renderers = new List<SkinnedMeshRenderer>();
+        foreach (var r in root.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+            if (r.sharedMesh != null) renderers.Add(r);
+        if (renderers.Count == 0) { msg = "No SkinnedMeshRenderer found under " + root.name; return false; }
+
+        var slots = new List<LipsyncGM.VisemeSlot>();
+        var skipped = new List<string>();
+        foreach (var s in ls.slots)
+        {
+            if (s.clip != null) slots.Add(s);
+            else skipped.Add(s.name);
+        }
+        if (slots.Count == 0) { msg = "No viseme slot has a clip. Generate or save the poses first."; return false; }
+
+        Transform[] all = root.GetComponentsInChildren<Transform>(true);
+        var curPos = new Vector3[all.Length];
+        var curRot = new Quaternion[all.Length];
+        var curScl = new Vector3[all.Length];
+        CaptureAll(all, curPos, curRot, curScl);
+
+        var baseMeshes = new Mesh[renderers.Count];
+        var posed = new Mesh[slots.Count, renderers.Count];
+        try
+        {
+            if (ls.HasDefaultPose) ls.RestoreDefaultPose();
+            var basePos = new Vector3[all.Length];
+            var baseRot = new Quaternion[all.Length];
+            var baseScl = new Vector3[all.Length];
+            CaptureAll(all, basePos, baseRot, baseScl);
+
+            for (int r = 0; r < renderers.Count; r++) baseMeshes[r] = Bake(renderers[r]);
+
+            for (int s = 0; s < slots.Count; s++)
+            {
+                RestoreAll(all, basePos, baseRot, baseScl);
+                slots[s].clip.SampleAnimation(root, slots[s].sampleTime);
+                for (int r = 0; r < renderers.Count; r++) posed[s, r] = Bake(renderers[r]);
+            }
+        }
+        finally
+        {
+            RestoreAll(all, curPos, curRot, curScl);
+            SceneView.RepaintAll();
+        }
+
+        // Keep only renderers that at least one viseme actually deforms (face, teeth, tongue...).
+        var affected = new List<int>();
+        for (int r = 0; r < renderers.Count; r++)
+            for (int s = 0; s < slots.Count; s++)
+                if (Differs(baseMeshes[r], posed[s, r])) { affected.Add(r); break; }
+        if (affected.Count == 0)
+        {
+            if (asObj) DestroyMeshes(baseMeshes, posed);
+            msg = "No mesh is deformed by the viseme clips. Check the clips and skin weights.";
+            return false;
+        }
+
+        string folder = EnsureFolder(ls) + "/Meshes";
+        if (!AssetDatabase.IsValidFolder(folder))
+            AssetDatabase.CreateFolder(folder.Substring(0, folder.LastIndexOf('/')), "Meshes");
+
+        int files = 0;
+        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (int r in affected)
+        {
+            string prefix = CharName(ls);
+            if (affected.Count > 1) prefix += "_" + SafeName(renderers[r].name);
+            string unique = prefix;
+            for (int i = 2; !used.Add(unique); i++) unique = prefix + "_" + i;
+
+            SaveMesh(baseMeshes[r], renderers[r], folder, unique + "_BS_Base", asObj);
+            if (asObj)
+            {
+                string relativeFolder = folder.Substring("Assets".Length).TrimStart('/', '\\');
+                baseFiles.Add(Path.Combine(Application.dataPath, relativeFolder, unique + "_BS_Base.obj"));
+                baseRenderers.Add(renderers[r]);
+            }
+            files++;
+            for (int s = 0; s < slots.Count; s++)
+            {
+                SaveMesh(posed[s, r], renderers[r], folder, unique + "_BS_" + SafeName(slots[s].name), asObj);
+                files++;
+            }
+        }
+
+        AssetDatabase.SaveAssets();
+        AssetDatabase.Refresh();
+        if (asObj) DestroyMeshes(baseMeshes, posed);
+        msg = "Exported " + files + " mesh files to " + folder +
+              (skipped.Count > 0 ? ". Skipped slots without a clip: " + string.Join(", ", skipped.ToArray()) : "");
+        return true;
+    }
+
+    static Mesh Bake(SkinnedMeshRenderer r)
+    {
+        var m = new Mesh();
+        r.BakeMesh(m, true);
+        m.RecalculateBounds();
+        return m;
+    }
+
+    static bool Differs(Mesh a, Mesh b)
+    {
+        Vector3[] va = a.vertices, vb = b.vertices;
+        if (va.Length != vb.Length) return true;
+        for (int i = 0; i < va.Length; i++)
+            if ((va[i] - vb[i]).sqrMagnitude > 1e-12f) return true;
+        return false;
+    }
+
+    static string SafeName(string s)
+    {
+        return Regex.Replace(s, "[^A-Za-z0-9_\\-]", "_");
+    }
+
+    static void SaveMesh(Mesh mesh, SkinnedMeshRenderer r, string folder, string name, bool asObj)
+    {
+        mesh.name = name;
+        if (asObj)
+        {
+            File.WriteAllText(folder + "/" + name + ".obj", ToObj(mesh, r.sharedMaterials));
+            return;
+        }
+
+        string path = folder + "/" + name + ".asset";
+        var existing = AssetDatabase.LoadAssetAtPath<Mesh>(path);
+        if (existing != null)
+        {
+            EditorUtility.CopySerialized(mesh, existing);
+            EditorUtility.SetDirty(existing);
+        }
+        else AssetDatabase.CreateAsset(mesh, path);
+    }
+
+    // Vertices are written in Unity order. X is mirrored and winding reversed (OBJ is right-handed).
+    static string ToObj(Mesh m, Material[] mats)
+    {
+        var inv = CultureInfo.InvariantCulture;
+        var sb = new StringBuilder();
+        sb.Append("o ").Append(m.name).Append('\n');
+
+        foreach (var v in m.vertices)
+            sb.AppendFormat(inv, "v {0:0.########} {1:0.########} {2:0.########}\n", -v.x, v.y, v.z);
+
+        Vector2[] uv = m.uv;
+        foreach (var t in uv)
+            sb.AppendFormat(inv, "vt {0:0.########} {1:0.########}\n", t.x, t.y);
+
+        Vector3[] normals = m.normals;
+        foreach (var n in normals)
+            sb.AppendFormat(inv, "vn {0:0.######} {1:0.######} {2:0.######}\n", -n.x, n.y, n.z);
+
+        bool hasUv = uv.Length > 0, hasN = normals.Length > 0;
+        for (int sub = 0; sub < m.subMeshCount; sub++)
+        {
+            if (m.GetTopology(sub) != MeshTopology.Triangles) continue;
+            string mat = sub < mats.Length && mats[sub] != null ? SafeName(mats[sub].name) : "mat" + sub;
+            sb.Append("g ").Append(m.name).Append('_').Append(sub).Append('\n');
+            sb.Append("usemtl ").Append(mat).Append('\n');
+
+            int[] tris = m.GetTriangles(sub);
+            for (int i = 0; i < tris.Length; i += 3)
+            {
+                sb.Append('f');
+                foreach (int k in new[] { tris[i], tris[i + 2], tris[i + 1] })
+                {
+                    int id = k + 1;
+                    sb.Append(' ').Append(id);
+                    if (hasUv || hasN) sb.Append('/');
+                    if (hasUv) sb.Append(id);
+                    if (hasN) sb.Append('/').Append(id);
+                }
+                sb.Append('\n');
+            }
+        }
+        return sb.ToString();
     }
 }
