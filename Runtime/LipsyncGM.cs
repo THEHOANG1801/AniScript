@@ -290,6 +290,11 @@ public partial class LipsyncGM : MonoBehaviour
     float audioWait;
     AudioClip observedSourceClip;
     bool observedSourcePlaying;
+    bool started;
+    bool sourceNeedsSync;     // The source started a clip whose timeline is not running yet.
+    bool waitingForPoses;     // Speak was called before the poses were baked.
+    TextAsset builtTimeFile;  // The file the current keys came from.
+    AudioClip timelineClip;   // The clip the current keys are played with.
 
     readonly List<EmoKey> emoKeys = new List<EmoKey>();
     float idleH, idleS;
@@ -397,6 +402,15 @@ public partial class LipsyncGM : MonoBehaviour
     {
         if (clip == null) return false;
 #if UNITY_EDITOR
+        // Usually the file is right beside the audio. Searching the whole project takes longer and delays the lipsync.
+        TextAsset beside = LoadBeside<TextAsset>(clip, clip.name + ".lstime");
+        if (beside != null)
+        {
+            timeFile = beside;
+            ClearTimelineState();
+            return true;
+        }
+
         string[] guids = AssetDatabase.FindAssets("t:TextAsset");
         string wanted = clip.name + ".lstime";
         string bestPath = null;
@@ -404,7 +418,7 @@ public partial class LipsyncGM : MonoBehaviour
         {
             string path = AssetDatabase.GUIDToAssetPath(guid);
             if (!string.Equals(System.IO.Path.GetFileName(path), wanted, StringComparison.OrdinalIgnoreCase)) continue;
-            if (!string.IsNullOrEmpty(audioSource != null && audioSource.clip == clip ? AssetDatabase.GetAssetPath(clip) : null))
+            if (!string.IsNullOrEmpty(AssetDatabase.GetAssetPath(clip)))
             {
                 string audioPath = AssetDatabase.GetAssetPath(clip).Replace('\\', '/');
                 string timePath = path.Replace('\\', '/');
@@ -423,6 +437,59 @@ public partial class LipsyncGM : MonoBehaviour
 #else
         return false;
 #endif
+    }
+
+#if UNITY_EDITOR
+    static T LoadBeside<T>(UnityEngine.Object asset, string fileName) where T : UnityEngine.Object
+    {
+        string path = AssetDatabase.GetAssetPath(asset);
+        if (string.IsNullOrEmpty(path)) return null;
+        return AssetDatabase.LoadAssetAtPath<T>(System.IO.Path.GetDirectoryName(path).Replace('\\', '/') + "/" + fileName);
+    }
+#endif
+
+    static string SourceAudioName(TextAsset file)
+    {
+        try
+        {
+            LipsyncTimeFileData data = JsonUtility.FromJson<LipsyncTimeFileData>(file.text);
+            return data != null ? data.sourceAudio : "";
+        }
+        catch (ArgumentException) { return ""; } // BuildTimelineFromFile reports unreadable files.
+    }
+
+    static bool IsTimeFileFor(TextAsset file, AudioClip clip)
+    {
+        return string.Equals(file.name, clip.name, StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(SourceAudioName(file), clip.name, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Selects the .lstime for the clip. Returns false, leaving timeFile unchanged, when there is none.</summary>
+    bool SelectTimeFileFor(AudioClip clip)
+    {
+        if (timeFile != null)
+        {
+            bool current = timeFile == builtTimeFile;
+            if (current ? clip == timelineClip : IsTimeFileFor(timeFile, clip)) return true;
+        }
+        return LoadTimeFileForAudio(clip) || (timeFile != null && IsTimeFileFor(timeFile, clip));
+    }
+
+    /// <summary>Finds the audio a .lstime was made from. Only possible in the Editor.</summary>
+    static AudioClip FindAudioFor(TextAsset file)
+    {
+#if UNITY_EDITOR
+        foreach (string clipName in new[] { file.name, SourceAudioName(file) })
+        {
+            if (string.IsNullOrEmpty(clipName)) continue;
+            foreach (string extension in new[] { ".wav", ".mp3", ".ogg", ".aif", ".aiff", ".flac" })
+            {
+                AudioClip clip = LoadBeside<AudioClip>(file, clipName + extension);
+                if (clip != null) return clip;
+            }
+        }
+#endif
+        return null;
     }
 
     public void ClearAudioCache()
@@ -484,11 +551,42 @@ public partial class LipsyncGM : MonoBehaviour
     {
         if (playOnStart || timeFile != null)
             Speak();
+        started = true;
     }
 
     public void Speak()
     {
+        AudioClip clip = GetAudioClip();
+        // LateUpdate keeps audioClip equal to the source's clip, so a different one was assigned since then.
+        if (audioClip != null && clip != audioClip && clip == observedSourceClip) clip = audioClip;
+
+        bool fileSwapped = started && timeFile != null && timeFile != builtTimeFile;
+        if (fileSwapped && clip != null && !IsTimeFileFor(timeFile, clip))
+        {
+            // Only the file was changed: the clip still belongs to the previous one.
+            AudioClip match = FindAudioFor(timeFile);
+            if (match != null) clip = match;
+        }
+        Speak(clip, fileSwapped);
+    }
+
+    void Speak(AudioClip clip, bool keepTimeFile)
+    {
+        playing = false;
+        useAudioTime = false;
+        sourceNeedsSync = false;
+        waitingForPoses = false;
+
+        if (clip != null)
+        {
+            audioClip = clip;
+            if (audioSource != null && audioSource.clip != clip) audioSource.clip = clip;
+            // A file of another clip would move the mouth to the wrong words. Without it, Text and audio are analyzed.
+            if (!keepTimeFile && !SelectTimeFileFor(clip) && timeFile != null && timelineClip != null && clip != timelineClip)
+                timeFile = null;
+        }
         BuildTimeline();
+        timelineClip = clip;
         if (duration <= 0f)
         {
             Debug.LogWarning("LipsyncGM: no usable timeline is available. " + DebugInfo, this);
@@ -496,7 +594,8 @@ public partial class LipsyncGM : MonoBehaviour
         }
         if (!HasBakedData)
         {
-            Debug.LogWarning("LipsyncGM: no baked pose data. Bake Poses in the Editor first.");
+            waitingForPoses = true;
+            Debug.LogWarning("LipsyncGM: no baked pose data. Bake Poses in the Editor first.", this);
             return;
         }
 
@@ -504,14 +603,12 @@ public partial class LipsyncGM : MonoBehaviour
         playing = true;
         audioStarted = false;
         audioWait = 0f;
-        useAudioTime = false;
-
-        AudioClip clip = GetAudioClip();
         if (audioSource != null && clip != null)
         {
-            if (audioSource.clip != clip) audioSource.clip = clip;
             audioSource.Play();
             useAudioTime = true;
+            observedSourceClip = clip;
+            observedSourcePlaying = audioSource.isPlaying;
         }
     }
 
@@ -525,55 +622,85 @@ public partial class LipsyncGM : MonoBehaviour
     public void Speak(string newText, AudioClip clip)
     {
         text = newText;
-        audioClip = clip;
-        Speak();
+        Speak(clip != null ? clip : GetAudioClip(), false);
     }
 
     public void Stop()
     {
         playing = false;
+        waitingForPoses = false;
         if (audioSource != null && useAudioTime && audioSource.isPlaying) audioSource.Stop();
         useAudioTime = false;
         ResetPose();
     }
 
-    void LateUpdate()
+    /// <summary>Plays the new timeline when another .lstime is assigned, without needing a call to Speak.</summary>
+    void FollowTimeFile()
     {
-        if (audioSource != null)
-        {
-            AudioClip sourceClip = audioSource.clip;
-            bool sourceStarted = audioSource.isPlaying && !observedSourcePlaying;
-            bool sourceClipChanged = sourceClip != observedSourceClip;
-            observedSourceClip = sourceClip;
-            observedSourcePlaying = audioSource.isPlaying;
+        if (timeFile == null) { builtTimeFile = null; return; }
+        if (timeFile == builtTimeFile) return;
 
-            if (sourceClip != null)
+        AudioClip clip = audioSource != null ? audioSource.clip : null;
+        if (clip != null && audioSource.isPlaying)
+        {
+            // A clip that has just started selects its own file in FollowAudioSource.
+            if (!observedSourcePlaying || clip != observedSourceClip) return;
+            if (IsTimeFileFor(timeFile, clip) || FindAudioFor(timeFile) == null)
             {
-                audioClip = sourceClip;
-                if (sourceClipChanged) ClearAudioCache();
-                if (audioSource.isPlaying && (sourceStarted || sourceClipChanged))
-                {
-                    if (!LoadTimeFileForAudio(sourceClip))
-                    {
-                        playing = false;
-                        useAudioTime = false;
-                        ResetPose();
-                        Debug.LogWarning("LipsyncGM: no matching .lstime found for AudioSource clip '" +
-                                         sourceClip.name + "'. Lipsync was not started.", this);
-                        return;
-                    }
-                    BuildTimeline();
-                    if (duration > 0f && HasBakedData)
-                    {
-                        time = audioSource.time + audioOffset;
-                        playing = true;
-                        useAudioTime = true;
-                        audioStarted = true;
-                        audioWait = 0f;
-                    }
-                }
+                sourceNeedsSync = false;
+                StartWithSource(clip);
+                return;
             }
         }
+        Speak();
+    }
+
+    void FollowAudioSource()
+    {
+        if (audioSource == null) return;
+        AudioClip sourceClip = audioSource.clip;
+        bool sourcePlaying = audioSource.isPlaying;
+        bool sourceClipChanged = sourceClip != observedSourceClip;
+        if (sourcePlaying && (!observedSourcePlaying || sourceClipChanged)) sourceNeedsSync = true;
+        observedSourceClip = sourceClip;
+        observedSourcePlaying = sourcePlaying;
+        if (sourceClip == null || !sourcePlaying) sourceNeedsSync = false;
+        if (sourceClip == null) return;
+
+        audioClip = sourceClip;
+        if (sourceClipChanged) ClearAudioCache();
+        // Poses of a spawned character can be baked after its audio has started.
+        if (!sourceNeedsSync || !HasBakedData) return;
+
+        sourceNeedsSync = false;
+        if (SelectTimeFileFor(sourceClip))
+        {
+            StartWithSource(sourceClip);
+            return;
+        }
+        playing = false;
+        useAudioTime = false;
+        ResetPose();
+        Debug.LogWarning("LipsyncGM: no matching .lstime found for AudioSource clip '" +
+                         sourceClip.name + "'. Lipsync was not started.", this);
+    }
+
+    void StartWithSource(AudioClip clip)
+    {
+        BuildTimeline();
+        timelineClip = clip;
+        playing = duration > 0f && HasBakedData;
+        useAudioTime = playing;
+        audioStarted = playing;
+        audioWait = 0f;
+        waitingForPoses = false;
+    }
+
+    void LateUpdate()
+    {
+        if (waitingForPoses && HasBakedData) Speak();
+        FollowTimeFile();
+        FollowAudioSource();
 
         if (!playing) { IdleEmotion(); return; }
 
@@ -583,6 +710,13 @@ public partial class LipsyncGM : MonoBehaviour
             {
                 audioStarted = true;
                 time = audioSource.time + audioOffset;
+                if (time >= duration)
+                {
+                    // The timeline is shorter than the audio: let the voice finish with the mouth at rest.
+                    ResetPose();
+                    IdleEmotion();
+                    return;
+                }
             }
             else if (audioStarted) { EndOrLoop(); return; }
             else
@@ -1156,6 +1290,7 @@ public partial class LipsyncGM : MonoBehaviour
     void BuildTimelineFromFile()
     {
         ClearTimelineState();
+        builtTimeFile = timeFile;
         LipsyncTimeFileData data;
         try
         {

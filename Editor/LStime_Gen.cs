@@ -446,6 +446,7 @@ public class LStime_Gen : EditorWindow
                 rig.timeFile = previousTimeFile;
                 rig.audioClip = previousAudioClip;
                 if (rig.audioSource != null) rig.audioSource.clip = previousSourceClip;
+                if (previousTimeFile != null) rig.BuildTimeline(); // Otherwise the rig plays the file it was given back.
             }
             for (int i = 0; i < previewBones.Length; i++)
             {
