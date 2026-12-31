@@ -43,6 +43,19 @@ public class LStime_Gen : EditorWindow
     AudioClip previousAudioClip;
     AudioClip previousSourceClip;
 
+    // The rig fields this window can change, so closing it can put them back. Serialized to survive script reloads.
+    [Serializable]
+    class RigField
+    {
+        public string name;
+        public bool wasOverride;
+        public UnityEngine.Object original, current;
+        public string originalText, currentText;
+    }
+    static readonly string[] RigFieldNames = { "timeFile", "audioClip", "audioSource", "text" };
+    [SerializeField] LipsyncGM trackedRig;
+    [SerializeField] List<RigField> trackedFields = new List<RigField>();
+
     [MenuItem("Tools/Animator/Lipsync GM/LStime Generator", false, 30)]
     static void OpenWindow()
     {
@@ -69,7 +82,81 @@ public class LStime_Gen : EditorWindow
         EditorSceneManager.sceneSaving -= OnSceneSaving;
     }
 
-    void OnPlayModeChanged(PlayModeStateChange state) { StopPreview(); }
+    // OnDisable also runs on script reloads; this only runs when the window is closed.
+    void OnDestroy() { RestoreRig(); }
+
+    void OnPlayModeChanged(PlayModeStateChange state)
+    {
+        if (state == PlayModeStateChange.ExitingEditMode || state == PlayModeStateChange.ExitingPlayMode) StopPreview();
+    }
+
+    /// <summary>Runs an action that may change the rig, and remembers the values from before it.</summary>
+    void ChangeRig(Action action)
+    {
+        // Unity already reverts Play Mode changes.
+        if (target == null || Application.isPlaying)
+        {
+            action();
+            return;
+        }
+        if (trackedRig != target)
+        {
+            RestoreRig();
+            trackedRig = target;
+            foreach (string field in RigFieldNames) trackedFields.Add(new RigField { name = field });
+            ReadRigFields(true, true);
+        }
+        else ReadRigFields(true, false);
+        try { action(); }
+        finally { if (trackedRig != null) ReadRigFields(false, false); }
+    }
+
+    // Before an action, a value this window did not set was edited by the user and becomes the original.
+    void ReadRigFields(bool beforeAction, bool first)
+    {
+        var serialized = new SerializedObject(trackedRig);
+        foreach (RigField field in trackedFields)
+        {
+            SerializedProperty property = serialized.FindProperty(field.name);
+            bool isText = property.propertyType == SerializedPropertyType.String;
+            UnityEngine.Object value = isText ? null : property.objectReferenceValue;
+            string text = isText ? property.stringValue : "";
+            if (beforeAction && (first || value != field.current || text != field.currentText))
+            {
+                field.original = value;
+                field.originalText = text;
+                field.wasOverride = property.prefabOverride;
+            }
+            field.current = value;
+            field.currentText = text;
+        }
+    }
+
+    void RestoreRig()
+    {
+        if (trackedRig != null)
+        {
+            var serialized = new SerializedObject(trackedRig);
+            foreach (RigField field in trackedFields)
+            {
+                SerializedProperty property = serialized.FindProperty(field.name);
+                bool isText = property.propertyType == SerializedPropertyType.String;
+                bool changedByUser = isText ? property.stringValue != field.currentText : property.objectReferenceValue != field.current;
+                bool changedHere = field.current != field.original || field.currentText != field.originalText;
+                if (changedByUser || !changedHere) continue;
+                if (isText) property.stringValue = field.originalText;
+                else property.objectReferenceValue = field.original;
+                serialized.ApplyModifiedProperties();
+                if (!field.wasOverride && property.prefabOverride)
+                {
+                    PrefabUtility.RevertPropertyOverride(property, InteractionMode.AutomatedAction);
+                    serialized.Update();
+                }
+            }
+        }
+        trackedRig = null;
+        trackedFields.Clear();
+    }
 
     // Never save the scene with the mouth in the middle of a preview.
     void OnSceneSaving(UnityEngine.SceneManagement.Scene scene, string path) { StopPreview(); }
@@ -183,6 +270,11 @@ public class LStime_Gen : EditorWindow
             MessageType.Info);
 
         target = (LipsyncGM)EditorGUILayout.ObjectField("LipsyncGM Rig (optional)", target, typeof(LipsyncGM), true);
+        if (!ReferenceEquals(trackedRig, null) && trackedRig != target)
+        {
+            StopPreview();
+            RestoreRig();
+        }
         sourceAudio = (AudioClip)EditorGUILayout.ObjectField("Source Audio", sourceAudio, typeof(AudioClip), false);
 
         EditorGUI.BeginChangeCheck();
@@ -198,7 +290,9 @@ public class LStime_Gen : EditorWindow
             using (new EditorGUI.DisabledScope(!assignTimelineToTarget || target == null))
                 assignAudioForPlayback = EditorGUILayout.ToggleLeft("Also set source audio for playback", assignAudioForPlayback);
         }
-        if (target == null)
+        if (target != null)
+            EditorGUILayout.HelpBox("Closing this window puts the rig's Time File, audio, and text back as they were. The .lstime files are kept.", MessageType.None);
+        else
             EditorGUILayout.HelpBox("No rig selected: the timeline will be saved as a standalone asset. To play it later, assign it to a LipsyncGM with baked pose data.", MessageType.None);
 
         string inputText = sourceTextFile != null ? sourceTextFile.text : manualText;
@@ -248,7 +342,7 @@ public class LStime_Gen : EditorWindow
         using (new EditorGUI.DisabledScope(problem != null))
         {
             if (GUILayout.Button(new GUIContent("▶ Play on Rig", "Plays the audio and its .lstime on the rig in the Scene view."), GUILayout.Height(30f)))
-                StartPreview(clip, timeline);
+                ChangeRig(() => StartPreview(clip, timeline));
         }
         if (problem != null) EditorGUILayout.HelpBox(problem, MessageType.None);
     }
@@ -428,7 +522,17 @@ public class LStime_Gen : EditorWindow
     {
         EditorGUILayout.Space(8f);
         EditorGUILayout.LabelField("Whole Folder", EditorStyles.boldLabel);
-        audioFolder = (DefaultAsset)EditorGUILayout.ObjectField("Audio Folder", audioFolder, typeof(DefaultAsset), false);
+        using (new EditorGUILayout.HorizontalScope())
+        {
+            audioFolder = (DefaultAsset)EditorGUILayout.ObjectField("Audio Folder", audioFolder, typeof(DefaultAsset), false);
+            if (GUILayout.Button("Browse...", GUILayout.Width(75f)))
+            {
+                string current = audioFolder != null ? AssetDatabase.GetAssetPath(audioFolder) : "Assets";
+                string picked = EditorUtility.OpenFolderPanel("Select the audio folder", Path.GetFullPath(current), "");
+                if (!string.IsNullOrEmpty(picked)) SelectAudioFolder(picked);
+                GUIUtility.ExitGUI();
+            }
+        }
         includeSubfolders = EditorGUILayout.Toggle("Include Subfolders", includeSubfolders);
 
         string folder = audioFolder != null ? AssetDatabase.GetAssetPath(audioFolder) : "";
@@ -447,6 +551,22 @@ public class LStime_Gen : EditorWindow
             MessageType.None);
     }
 
+    void SelectAudioFolder(string fullPath)
+    {
+        string assets = Path.GetFullPath(Application.dataPath).Replace('\\', '/').TrimEnd('/');
+        string picked = Path.GetFullPath(fullPath).Replace('\\', '/').TrimEnd('/');
+        bool inAssets = (picked + "/").StartsWith(assets + "/", StringComparison.OrdinalIgnoreCase);
+        DefaultAsset folder = inAssets
+            ? AssetDatabase.LoadAssetAtPath<DefaultAsset>("Assets" + picked.Substring(assets.Length)) : null;
+        if (folder == null)
+        {
+            statusMessage = "Choose a folder inside this project's Assets folder: " + assets;
+            return;
+        }
+        audioFolder = folder;
+        statusMessage = "";
+    }
+
     // Progress bars and asset imports break the layout when they run inside OnGUI.
     void RunAfterGUI(Action action)
     {
@@ -454,7 +574,7 @@ public class LStime_Gen : EditorWindow
         {
             if (this == null) return;
             StopPreview();
-            action();
+            ChangeRig(action);
             Repaint();
         };
     }
