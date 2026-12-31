@@ -143,6 +143,10 @@ public static class LipsyncTuneFileIO
 
         Undo.RecordObject(target, "Cancel LipSync Tune Load");
         LipsyncGM.LipsyncTuneSnapshot snapshot = target.tuneLoadSnapshot;
+        // An empty snapshot was never captured; restoring it would erase the rig setup and default pose.
+        if (snapshot != null && snapshot.sampleRoot == null && snapshot.mouthRoot == null &&
+            snapshot.mouthBones.Count == 0 && snapshot.defaultPose.Count == 0)
+            snapshot = null;
         if (snapshot != null)
         {
             target.sampleRoot = snapshot.sampleRoot;
@@ -407,7 +411,9 @@ public static class LipsyncTuneFileIO
 
             Undo.RecordObject(target, "Load LipSync Tune");
             Undo.RecordObjects(root.GetComponentsInChildren<Transform>(true), "Load LipSync Tune");
-            if (target.tuneLoadSnapshot == null)
+            LipSyncPoseSuggester.ApplyDefaultPose(target);
+            // Unity serializes a null snapshot as an empty one, so loadedTunePath tells whether a tune is active.
+            if (target.tuneLoadSnapshot == null || string.IsNullOrEmpty(target.loadedTunePath))
                 target.tuneLoadSnapshot = CaptureSnapshot(target);
             if (restoreSampleRoot) target.sampleRoot = root.gameObject;
             target.poseParams = loaded;
@@ -440,6 +446,8 @@ public static class LipsyncTuneFileIO
             }
             target.poseBoneDeltas = restoreBoneDeltas ? loadedBoneDeltas : new List<LipsyncGM.PoseBoneDelta>();
             target.loadedTunePath = Path.GetFullPath(path);
+            // The tune may have replaced the default pose.
+            if (restoreSavedBasePose) LipSyncPoseSuggester.ApplyDefaultPose(target);
 
             EditorUtility.SetDirty(target);
             PrefabUtility.RecordPrefabInstancePropertyModifications(target);

@@ -722,6 +722,9 @@ public static class LipSyncPoseSuggester
             }
         }
 
+        // Suggested poses are offsets from the base pose, so never build them on a previewed or edited mouth.
+        ApplyDefaultPose(ls);
+
         string err;
         Frame f = BuildFrame(ls, out err);
         if (f == null) { msg = err; return false; }
@@ -1068,6 +1071,16 @@ public static class LipSyncPoseSuggester
         Undo.RecordObjects(root.GetComponentsInChildren<Transform>(true), "Reset lip pose");
         if (ls.RestoreDefaultPose() == 0) ls.ResetPose();
         SceneView.RepaintAll();
+    }
+
+    /// <summary>Resets the rig to its default pose. If none was captured, the baked rest pose (or else the current pose) becomes the default.</summary>
+    public static void ApplyDefaultPose(LipsyncGM ls)
+    {
+        ResetToDefault(ls);
+        if (ls.HasDefaultPose) return;
+        Undo.RecordObject(ls, "Capture default pose");
+        ls.CaptureDefaultPose();
+        EditorUtility.SetDirty(ls);
     }
 
     // ───────────── Export viseme meshes (blendshape targets) ─────────────
