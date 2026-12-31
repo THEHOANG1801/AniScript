@@ -203,14 +203,13 @@ public class LStime_Gen : EditorWindow
         if (string.IsNullOrWhiteSpace(component.text)) return "LipsyncGM Text is empty.";
 
         AudioClip inputAudio = component.GetAudioClip();
-        if (inputAudio != null && inputAudio.loadType == AudioClipLoadType.Streaming)
-            return "The current Audio Clip uses Streaming load type. Change it to Decompress On Load or Compressed In Memory, then generate again.";
 
         LipsyncTimeFileData data;
         string buildInfo;
         try
         {
-            data = BuildTimeFileData(component, component.text, inputAudio, out buildInfo);
+            using (var readable = new ReadableAudioClip(inputAudio))
+                data = BuildTimeFileData(component, component.text, readable.Clip, out buildInfo);
             if (inputAudio == null)
                 buildInfo += "\nNo AudioClip is assigned.";
         }
@@ -298,16 +297,9 @@ public class LStime_Gen : EditorWindow
         string inputText = sourceTextFile != null ? sourceTextFile.text : manualText;
         bool inputReady = inputMode == InputMode.VoiceOnly
             ? !string.IsNullOrEmpty(rhubarbPath) : !string.IsNullOrWhiteSpace(inputText);
-        bool audioCanBeAnalyzed = sourceAudio != null && sourceAudio.loadType != AudioClipLoadType.Streaming;
-        if (sourceAudio != null && !audioCanBeAnalyzed)
-        {
-            EditorGUILayout.HelpBox(
-                "This clip uses Streaming load type, which LipsyncGM cannot analyze with GetData. Change it to Decompress On Load or Compressed In Memory before generating.",
-                MessageType.Warning);
-        }
 
         EditorGUILayout.Space(6f);
-        using (new EditorGUI.DisabledScope(!audioCanBeAnalyzed || !inputReady))
+        using (new EditorGUI.DisabledScope(sourceAudio == null || !inputReady))
         {
             if (GUILayout.Button("Generate .lstime", GUILayout.Height(30f)))
                 RunAfterGUI(() => Generate(inputText));
@@ -608,11 +600,6 @@ public class LStime_Gen : EditorWindow
                 problems.Add(fileName + ": could not be loaded.");
                 continue;
             }
-            if (clip.loadType == AudioClipLoadType.Streaming)
-            {
-                problems.Add(fileName + ": uses Streaming load type. Change it to Decompress On Load or Compressed In Memory.");
-                continue;
-            }
             string outputPath = GetOutputPath(target, clip);
             if (!usedOutputs.Add(outputPath))
             {
@@ -623,15 +610,20 @@ public class LStime_Gen : EditorWindow
             bool wasLoaded = clip.loadState == AudioDataLoadState.Loaded;
             try
             {
-                List<LipsyncGM.VoiceCue> cues = RhubarbLipSync.Analyze(clip, rhubarbPath, recognizer,
-                    (i + 1) + "/" + audioPaths.Count + "  " + fileName);
-                if (cues == null)
+                LipsyncTimeFileData data;
+                using (var readable = new ReadableAudioClip(clip))
                 {
-                    cancelled = true;
-                    break;
+                    AudioClip audio = readable.Clip;
+                    List<LipsyncGM.VoiceCue> cues = RhubarbLipSync.Analyze(audio, rhubarbPath, recognizer,
+                        (i + 1) + "/" + audioPaths.Count + "  " + fileName);
+                    if (cues == null)
+                    {
+                        cancelled = true;
+                        break;
+                    }
+                    string info;
+                    data = BuildTimeFileData(target, generator => generator.GenerateTimeFileData(cues, audio), out info);
                 }
-                string info;
-                LipsyncTimeFileData data = BuildTimeFileData(target, generator => generator.GenerateTimeFileData(cues, clip), out info);
                 if (data.poses.Count == 0) problems.Add(fileName + ": no speech was detected.");
                 else if (SaveTimeline(data, outputPath) == null) problems.Add(fileName + ": Unity did not import the .lstime.");
                 else saved++;
@@ -744,17 +736,21 @@ public class LStime_Gen : EditorWindow
         string buildInfo;
         try
         {
-            if (inputMode == InputMode.VoiceOnly)
+            using (var readable = new ReadableAudioClip(sourceAudio))
             {
-                List<LipsyncGM.VoiceCue> cues = RhubarbLipSync.Analyze(sourceAudio, rhubarbPath, recognizer);
-                if (cues == null)
+                AudioClip audio = readable.Clip;
+                if (inputMode == InputMode.VoiceOnly)
                 {
-                    statusMessage = "Voice analysis cancelled.";
-                    return;
+                    List<LipsyncGM.VoiceCue> cues = RhubarbLipSync.Analyze(audio, rhubarbPath, recognizer);
+                    if (cues == null)
+                    {
+                        statusMessage = "Voice analysis cancelled.";
+                        return;
+                    }
+                    data = BuildTimeFileData(target, generator => generator.GenerateTimeFileData(cues, audio), out buildInfo);
                 }
-                data = BuildTimeFileData(target, generator => generator.GenerateTimeFileData(cues, sourceAudio), out buildInfo);
+                else data = BuildTimeFileData(target, inputText, audio, out buildInfo);
             }
-            else data = BuildTimeFileData(target, inputText, sourceAudio, out buildInfo);
         }
         catch (Exception e)
         {
