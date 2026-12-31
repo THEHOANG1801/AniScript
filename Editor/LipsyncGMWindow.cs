@@ -334,6 +334,16 @@ public class LipsyncGMWindow : EditorWindow
         EditorGUI.BeginDisabledGroup(Application.isPlaying);
         if (GUILayout.Button("Export Visemes to BlendShapeManager", GUILayout.Height(26)))
             pending = () => LipSyncPoseSuggester.ExportVisemesToBlendShapeManagerDialog(target);
+        if (GUILayout.Button(new GUIContent("Link LipSync to Blendshapes",
+                "Maps PuppetFace LipSync phonemes to the blendshapes already on the mesh. Use it when LipSync was added after exporting."), GUILayout.Height(26)))
+            pending = () =>
+            {
+                string msg;
+                bool linked = LipSyncPoseSuggester.LinkPuppetFaceLipSync(target, out msg);
+                ShowNotification(new GUIContent(msg));
+                if (linked) Debug.Log(msg, target);
+                else Debug.LogWarning(msg, target);
+            };
         EditorGUI.EndDisabledGroup();
 
         using (new EditorGUILayout.HorizontalScope())

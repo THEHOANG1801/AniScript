@@ -996,6 +996,137 @@ public partial class LipsyncGM : MonoBehaviour
         DebugInfo = string.IsNullOrEmpty(DebugInfo) ? info : DebugInfo + "\n" + info;
     }
 
+<<<<<<< Updated upstream
+=======
+    static float CueOpenness(string pose)
+    {
+        switch (pose)
+        {
+            case "A": return 1f;
+            case "O": return 0.65f;
+            case "E": return 0.45f;
+            case "DTNL": return 0.3f;
+            case "U":
+            case "I": return 0.2f;
+            case "FV": return 0.1f;
+            default: return 0f;
+        }
+    }
+
+    // Same scale as the text tokens. Syllable peaks get 1 and are never dropped.
+    static float CueImportance(string pose)
+    {
+        switch (pose)
+        {
+            case "BMP": return 0.95f;
+            case "FV": return 0.8f;
+            case "DTNL": return 0.35f;
+            case "I": return 0.2f; // Mostly K, S, T and similar consonants.
+            default: return 0.5f;
+        }
+    }
+
+    /// <summary>
+    /// Uses the cues only to know which sound is spoken and when. Silence, fast speech reduction,
+    /// loudness and key spacing go through the same steps and settings as text + audio.
+    /// </summary>
+    void BuildTimelineFromCues(List<VoiceCue> cues, AudioClip clip)
+    {
+        ClearTimelineState();
+
+        List<Vector2> segs = AnalyzeSpeech(clip);
+        DebugInfo = "";
+        if (segs == null) segs = new List<Vector2> { new Vector2(0f, clip.length) };
+
+        var toks = new List<TTok>();
+        var segRates = new List<float>();
+        var gaps = new List<Vector2>();
+        int detected = 0, syllables = 0;
+        float speechTotal = 0f, cur = 0f;
+        for (int k = 0; k < segs.Count; k++)
+        {
+            List<VoiceCue> spoken = CuesInSegment(cues, segs[k]);
+            detected += spoken.Count;
+            int syl = spoken.Count > 0 ? AddCueTokens(spoken, k, toks, gaps) : 0;
+            float dur = segs[k].y - segs[k].x;
+            segRates.Add(syl / dur);
+            if (spoken.Count == 0) continue;
+
+            syllables += syl;
+            speechTotal += dur;
+            if (segs[k].x - cur > 0.02f) gaps.Add(new Vector2(cur, segs[k].x));
+            cur = segs[k].y;
+        }
+        if (toks.Count == 0)
+        {
+            DebugInfo = "No speech detected in the audio.";
+            return;
+        }
+        if (clip.length - cur > 0.02f) gaps.Add(new Vector2(cur, clip.length));
+        DebugRate = syllables / speechTotal;
+
+        ReduceTokens(toks, segRates);
+        AssembleKeys(toks, segRates, gaps, clip.length, clip.length + 0.05f);
+
+        DebugInfo = "Voice: " + segs.Count + " speech segments, rate ≈ " + DebugRate.ToString("0.0") +
+                    " syllables/s, " + detected + " sounds detected, " + keys.Count + " pose keys";
+    }
+
+    static List<VoiceCue> CuesInSegment(List<VoiceCue> cues, Vector2 seg)
+    {
+        const float minLength = 0.03f;
+        var result = new List<VoiceCue>();
+        foreach (var cue in cues)
+        {
+            if (cue.pose == "Rest") continue;
+            float start = Mathf.Max(cue.start, seg.x);
+            float end = Mathf.Min(cue.end, seg.y);
+            if (end - start >= minLength)
+                result.Add(new VoiceCue { start = start, end = end, pose = cue.pose });
+        }
+        return result;
+    }
+
+    /// <summary>Adds one token per important sound and returns the estimated syllable count.</summary>
+    int AddCueTokens(List<VoiceCue> cues, int seg, List<TTok> toks, List<Vector2> gaps)
+    {
+        const float shortCue = 0.12f;
+        const float syllableLength = 0.22f;
+        int syllables = 0;
+        string prev = "Rest";
+        for (int i = 0; i < cues.Count; i++)
+        {
+            VoiceCue cue = cues[i];
+            // A pause inside the segment counts only if it is long enough for minSilence.
+            if (i > 0 && cue.start - cues[i - 1].end >= minSilence)
+            {
+                gaps.Add(new Vector2(cues[i - 1].end, cue.start));
+                prev = "Rest";
+            }
+            bool pauseAfter = i == cues.Count - 1 || cues[i + 1].start - cue.end >= minSilence;
+            string next = pauseAfter ? "Rest" : cues[i + 1].pose;
+
+            float len = cue.end - cue.start;
+            float open = CueOpenness(cue.pose);
+            bool peak = open > CueOpenness(prev) && open >= CueOpenness(next);
+            bool minor = cue.pose == "I" || cue.pose == "E" || cue.pose == "DTNL";
+            // Short transitional sounds only add jitter: let the mouth blend straight between their neighbours.
+            if (minor && !peak && len < shortCue && prev != next) continue;
+
+            // A long sound usually spans several syllables, so repeat it and let loudness shape each one.
+            int count = Mathf.Max(1, Mathf.RoundToInt(len / syllableLength));
+            syllables += peak ? count : count - 1;
+            for (int n = 0; n < count; n++)
+            {
+                float imp = n > 0 ? Mathf.Min(0.5f, CueImportance(cue.pose)) : peak ? 1f : CueImportance(cue.pose);
+                toks.Add(new TTok { time = cue.start + len * (n + 0.5f) / count, slot = cue.pose, imp = imp, seg = seg });
+            }
+            prev = cue.pose;
+        }
+        return syllables;
+    }
+
+>>>>>>> Stashed changes
     void ClearTimelineState()
     {
         keys.Clear();

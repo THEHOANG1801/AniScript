@@ -1155,6 +1155,40 @@ public static class LipSyncPoseSuggester
         return linked == baseFiles.Count;
     }
 
+    /// <summary>Links every PuppetFace.LipSync under the character to the blendshapes its mesh already has.</summary>
+    public static bool LinkPuppetFaceLipSync(LipsyncGM ls, out string msg)
+    {
+        if (ls == null) { msg = "No LipsyncGM component was provided."; return false; }
+
+        GameObject root = ls.GetSampleRoot();
+        int linked = 0, found = 0;
+        var failures = new List<string>();
+        foreach (MonoBehaviour component in root.GetComponentsInChildren<MonoBehaviour>(true))
+        {
+            if (component == null || component.GetType().FullName != "PuppetFace.LipSync") continue;
+            found++;
+            FieldInfo skinField = component.GetType().GetField("Skin", BindingFlags.Instance | BindingFlags.Public);
+            SkinnedMeshRenderer skin = skinField != null ? skinField.GetValue(component) as SkinnedMeshRenderer : null;
+            if (skin == null) skin = component.GetComponent<SkinnedMeshRenderer>();
+            string reason;
+            if (skin == null) failures.Add(component.name + " (assign its Skinned Mesh first)");
+            else if (skin.sharedMesh == null || skin.sharedMesh.blendShapeCount == 0)
+                failures.Add(component.name + " (the mesh has no blendshapes; export the visemes first)");
+            else if (BindPuppetFaceLipSync(component, skin, out reason)) linked++;
+            else failures.Add(component.name + " (" + reason + ")");
+        }
+
+        if (found == 0)
+        {
+            msg = "No PuppetFace.LipSync component was found under " + root.name + ". Add one to the skinned mesh first.";
+            return false;
+        }
+        msg = "Linked blendshapes to " + linked + " of " + found + " PuppetFace LipSync component(s).";
+        if (failures.Count > 0) msg += " Not linked: " + string.Join("; ", failures.ToArray());
+        else msg += " Save the scene to keep the link.";
+        return failures.Count == 0;
+    }
+
     static bool BindPuppetFaceLipSync(GameObject root, SkinnedMeshRenderer renderer, out string message)
     {
         MonoBehaviour lipSync = null;
@@ -1173,10 +1207,14 @@ public static class LipSyncPoseSuggester
 
         if (lipSync == null)
         {
-            message = "no matching PuppetFace.LipSync component was found";
+            message = "no matching PuppetFace.LipSync component was found; add one, then use Link LipSync to Blendshapes";
             return false;
         }
+        return BindPuppetFaceLipSync(lipSync, renderer, out message);
+    }
 
+    static bool BindPuppetFaceLipSync(MonoBehaviour lipSync, SkinnedMeshRenderer renderer, out string message)
+    {
         FieldInfo indexesField = lipSync.GetType().GetField("BlendShapeIndexes", BindingFlags.Instance | BindingFlags.Public);
         if (indexesField == null)
         {
@@ -1189,7 +1227,7 @@ public static class LipSyncPoseSuggester
             new[] { "MBP", "BMP" },
             new[] { "etc", "DTNL" },
             new[] { "E" },
-            new[] { "AI", "I", "A" },
+            new[] { "AI", "A", "I" },
             new[] { "O" },
             new[] { "U" },
             new[] { "FV" },
@@ -1208,6 +1246,9 @@ public static class LipSyncPoseSuggester
             }
         }
 
+        Undo.RecordObject(lipSync, "Link LipSync to blendshapes");
+        FieldInfo skin = lipSync.GetType().GetField("Skin", BindingFlags.Instance | BindingFlags.Public);
+        if (skin != null) skin.SetValue(lipSync, renderer);
         indexesField.SetValue(lipSync, indexes);
         ResetFaceShapeBlendShapeOverrides(lipSync);
         EditorUtility.SetDirty(lipSync);

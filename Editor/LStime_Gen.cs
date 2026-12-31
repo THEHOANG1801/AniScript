@@ -7,6 +7,21 @@ using UnityEngine;
 
 public class LStime_Gen : EditorWindow
 {
+<<<<<<< Updated upstream
+=======
+    enum InputMode { TextAndAudio, VoiceOnly }
+
+    static readonly string[] InputModeLabels = { "Text + Audio", "Voice Only (Rhubarb)" };
+    static readonly string[] RecognizerLabels = { "Any language (phonetic)", "English" };
+    const string InputModePrefKey = "LStime_Gen.InputMode";
+    const string RecognizerPrefKey = "LStime_Gen.Recognizer";
+
+    InputMode inputMode;
+    RhubarbLipSync.Recognizer recognizer;
+    string rhubarbPath;
+    DefaultAsset audioFolder;
+    bool includeSubfolders = true;
+>>>>>>> Stashed changes
     LipsyncGM target;
     AudioClip sourceAudio;
     TextAsset sourceTextFile;
@@ -14,6 +29,7 @@ public class LStime_Gen : EditorWindow
     bool assignTimelineToTarget = true;
     bool assignAudioForPlayback = true;
     Vector2 textScroll;
+    Vector2 windowScroll;
     string statusMessage = "";
 
     [MenuItem("Tools/Animator/Lipsync GM/LStime Generator", false, 30)]
@@ -89,24 +105,11 @@ public class LStime_Gen : EditorWindow
             return "No pose keys were generated. Check the current Text and baked pose slots.";
         }
 
-        string saveFolder, defaultName;
-        GetAudioOutputDefaults(component, inputAudio, out saveFolder, out defaultName);
-        string assetPath = EditorUtility.SaveFilePanelInProject(
-            "Save LipSync Timeline", defaultName, "lstime",
-            "Save the timeline next to its source audio using the same file name.", saveFolder);
-        if (string.IsNullOrEmpty(assetPath))
-        {
-            component.BuildTimeline();
-            return "Timeline generation cancelled.";
-        }
+        string assetPath = GetOutputPath(component, inputAudio);
 
         try
         {
-            string projectRoot = Directory.GetParent(Application.dataPath).FullName;
-            string fullPath = Path.GetFullPath(Path.Combine(projectRoot, assetPath));
-            File.WriteAllText(fullPath, JsonUtility.ToJson(data, true), new UTF8Encoding(false));
-            AssetDatabase.ImportAsset(assetPath, ImportAssetOptions.ForceUpdate);
-            TextAsset imported = AssetDatabase.LoadAssetAtPath<TextAsset>(assetPath);
+            TextAsset imported = SaveTimeline(data, assetPath);
             if (imported == null)
             {
                 component.BuildTimeline();
@@ -131,12 +134,71 @@ public class LStime_Gen : EditorWindow
 
     void OnGUI()
     {
+        using (var scrollView = new EditorGUILayout.ScrollViewScope(windowScroll))
+        {
+            windowScroll = scrollView.scrollPosition;
+            DrawContents();
+        }
+    }
+
+    void DrawContents()
+    {
         EditorGUILayout.HelpBox(
             "Generate a standalone .lstime from text and audio. A LipsyncGM rig is optional; assign one only if you also want to load the generated timeline onto it.",
             MessageType.Info);
 
         target = (LipsyncGM)EditorGUILayout.ObjectField("LipsyncGM Rig (optional)", target, typeof(LipsyncGM), true);
         sourceAudio = (AudioClip)EditorGUILayout.ObjectField("Source Audio", sourceAudio, typeof(AudioClip), false);
+<<<<<<< Updated upstream
+=======
+
+        EditorGUI.BeginChangeCheck();
+        inputMode = (InputMode)EditorGUILayout.Popup("Input", (int)inputMode, InputModeLabels);
+        if (EditorGUI.EndChangeCheck()) EditorPrefs.SetInt(InputModePrefKey, (int)inputMode);
+
+        if (inputMode == InputMode.VoiceOnly) DrawRhubarbOptions();
+        else DrawTextOptions();
+
+        using (new EditorGUI.DisabledScope(target == null))
+        {
+            assignTimelineToTarget = EditorGUILayout.ToggleLeft("Assign generated .lstime to LipsyncGM", assignTimelineToTarget);
+            using (new EditorGUI.DisabledScope(!assignTimelineToTarget || target == null))
+                assignAudioForPlayback = EditorGUILayout.ToggleLeft("Also set source audio for playback", assignAudioForPlayback);
+        }
+        if (target == null)
+            EditorGUILayout.HelpBox("No rig selected: the timeline will be saved as a standalone asset. To play it later, assign it to a LipsyncGM with baked pose data.", MessageType.None);
+
+        string inputText = sourceTextFile != null ? sourceTextFile.text : manualText;
+        bool inputReady = inputMode == InputMode.VoiceOnly
+            ? !string.IsNullOrEmpty(rhubarbPath) : !string.IsNullOrWhiteSpace(inputText);
+        bool audioCanBeAnalyzed = sourceAudio != null && sourceAudio.loadType != AudioClipLoadType.Streaming;
+        if (sourceAudio != null && !audioCanBeAnalyzed)
+        {
+            EditorGUILayout.HelpBox(
+                "This clip uses Streaming load type, which LipsyncGM cannot analyze with GetData. Change it to Decompress On Load or Compressed In Memory before generating.",
+                MessageType.Warning);
+        }
+
+        EditorGUILayout.Space(6f);
+        using (new EditorGUI.DisabledScope(!audioCanBeAnalyzed || !inputReady))
+        {
+            if (GUILayout.Button("Generate .lstime", GUILayout.Height(30f)))
+                RunAfterGUI(() => Generate(inputText));
+        }
+
+        if (inputMode == InputMode.VoiceOnly) DrawFolderOptions();
+
+        if (!string.IsNullOrEmpty(statusMessage))
+        {
+            EditorGUILayout.Space(6f);
+            EditorGUILayout.HelpBox(statusMessage, statusMessage.StartsWith("Generated", StringComparison.Ordinal)
+                ? MessageType.Info : MessageType.Warning);
+        }
+    }
+
+    void DrawTextOptions()
+    {
+>>>>>>> Stashed changes
         sourceTextFile = (TextAsset)EditorGUILayout.ObjectField("Text File (optional)", sourceTextFile, typeof(TextAsset), false);
 
         if (sourceTextFile == null)
@@ -184,6 +246,122 @@ public class LStime_Gen : EditorWindow
             EditorGUILayout.HelpBox(statusMessage, statusMessage.StartsWith("Generated", StringComparison.Ordinal)
                 ? MessageType.Info : MessageType.Warning);
         }
+    }
+
+    void DrawFolderOptions()
+    {
+        EditorGUILayout.Space(8f);
+        EditorGUILayout.LabelField("Whole Folder", EditorStyles.boldLabel);
+        audioFolder = (DefaultAsset)EditorGUILayout.ObjectField("Audio Folder", audioFolder, typeof(DefaultAsset), false);
+        includeSubfolders = EditorGUILayout.Toggle("Include Subfolders", includeSubfolders);
+
+        string folder = audioFolder != null ? AssetDatabase.GetAssetPath(audioFolder) : "";
+        bool validFolder = AssetDatabase.IsValidFolder(folder) &&
+                           (folder == "Assets" || folder.StartsWith("Assets/", StringComparison.Ordinal));
+        if (audioFolder != null && !validFolder)
+            EditorGUILayout.HelpBox("Choose a folder inside Assets.", MessageType.Warning);
+
+        using (new EditorGUI.DisabledScope(!validFolder || string.IsNullOrEmpty(rhubarbPath)))
+        {
+            if (GUILayout.Button("Generate .lstime for Folder", GUILayout.Height(30f)))
+                RunAfterGUI(() => GenerateFolder(folder));
+        }
+        EditorGUILayout.HelpBox(
+            "Each .lstime is saved next to its audio and replaces any earlier one. The rig above only supplies settings; nothing is assigned to it.",
+            MessageType.None);
+    }
+
+    // Progress bars and asset imports break the layout when they run inside OnGUI.
+    void RunAfterGUI(Action action)
+    {
+        EditorApplication.delayCall += () =>
+        {
+            if (this == null) return;
+            action();
+            Repaint();
+        };
+    }
+
+    void GenerateFolder(string folder)
+    {
+        var audioPaths = new List<string>();
+        foreach (string guid in AssetDatabase.FindAssets("t:AudioClip", new[] { folder }))
+        {
+            string path = AssetDatabase.GUIDToAssetPath(guid);
+            if (includeSubfolders || Path.GetDirectoryName(path).Replace('\\', '/') == folder)
+                audioPaths.Add(path);
+        }
+        audioPaths.Sort(StringComparer.OrdinalIgnoreCase);
+        if (audioPaths.Count == 0)
+        {
+            statusMessage = "No audio clips were found in " + folder + ".";
+            return;
+        }
+
+        int saved = 0;
+        bool cancelled = false;
+        var problems = new List<string>();
+        var usedOutputs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < audioPaths.Count; i++)
+        {
+            string fileName = Path.GetFileName(audioPaths[i]);
+            AudioClip clip = AssetDatabase.LoadAssetAtPath<AudioClip>(audioPaths[i]);
+            if (clip == null)
+            {
+                problems.Add(fileName + ": could not be loaded.");
+                continue;
+            }
+            if (clip.loadType == AudioClipLoadType.Streaming)
+            {
+                problems.Add(fileName + ": uses Streaming load type. Change it to Decompress On Load or Compressed In Memory.");
+                continue;
+            }
+            string outputPath = GetOutputPath(target, clip);
+            if (!usedOutputs.Add(outputPath))
+            {
+                problems.Add(fileName + ": skipped, another clip in this folder has the same name.");
+                continue;
+            }
+
+            bool wasLoaded = clip.loadState == AudioDataLoadState.Loaded;
+            try
+            {
+                List<LipsyncGM.VoiceCue> cues = RhubarbLipSync.Analyze(clip, rhubarbPath, recognizer,
+                    (i + 1) + "/" + audioPaths.Count + "  " + fileName);
+                if (cues == null)
+                {
+                    cancelled = true;
+                    break;
+                }
+                string info;
+                LipsyncTimeFileData data = BuildTimeFileData(target, generator => generator.GenerateTimeFileData(cues, clip), out info);
+                if (data.poses.Count == 0) problems.Add(fileName + ": no speech was detected.");
+                else if (SaveTimeline(data, outputPath) == null) problems.Add(fileName + ": Unity did not import the .lstime.");
+                else saved++;
+            }
+            catch (Exception e)
+            {
+                problems.Add(fileName + ": " + e.Message);
+                Debug.LogException(e);
+            }
+            finally
+            {
+                if (!wasLoaded) clip.UnloadAudioData();
+            }
+        }
+        if (target != null) target.BuildTimeline();
+
+        statusMessage = (cancelled ? "Cancelled. " : "") + "Generated " + saved + " of " + audioPaths.Count + " .lstime files in " + folder;
+        if (problems.Count > 0) statusMessage = "Some clips had problems. " + statusMessage + "\n" + string.Join("\n", problems.ToArray());
+    }
+
+    static TextAsset SaveTimeline(LipsyncTimeFileData data, string assetPath)
+    {
+        string projectRoot = Directory.GetParent(Application.dataPath).FullName;
+        string fullPath = Path.GetFullPath(Path.Combine(projectRoot, assetPath));
+        File.WriteAllText(fullPath, JsonUtility.ToJson(data, true), new UTF8Encoding(false));
+        AssetDatabase.ImportAsset(assetPath, ImportAssetOptions.ForceUpdate);
+        return AssetDatabase.LoadAssetAtPath<TextAsset>(assetPath);
     }
 
     static string GetCharacterFolder(LipsyncGM component)
@@ -242,6 +420,24 @@ public class LStime_Gen : EditorWindow
             fileName = fileName.Replace(invalid, '_');
     }
 
+    // Regenerating replaces the previous timeline of the same audio.
+    static string GetOutputPath(LipsyncGM component, AudioClip clip)
+    {
+        string folder, fileName;
+        GetAudioOutputDefaults(component, clip, out folder, out fileName);
+        string assetPath = folder + "/" + fileName + ".lstime";
+
+        // Without audio the name is generic, so only replace the timeline this component already uses.
+        if (clip == null)
+        {
+            string current = component.timeFile != null ? AssetDatabase.GetAssetPath(component.timeFile) : "";
+            bool ownsCurrent = current.StartsWith(folder + "/" + fileName, StringComparison.Ordinal) &&
+                               current.EndsWith(".lstime", StringComparison.OrdinalIgnoreCase);
+            return ownsCurrent ? current : AssetDatabase.GenerateUniqueAssetPath(assetPath);
+        }
+        return assetPath;
+    }
+
     void Generate(string inputText)
     {
         if (sourceAudio == null || string.IsNullOrWhiteSpace(inputText)) return;
@@ -267,24 +463,11 @@ public class LStime_Gen : EditorWindow
             return;
         }
 
-        string saveFolder, defaultName;
-        GetAudioOutputDefaults(target, sourceAudio, out saveFolder, out defaultName);
-        string assetPath = EditorUtility.SaveFilePanelInProject(
-            "Save LipSync Timeline", defaultName, "lstime",
-            "Save the timeline next to its source audio using the same file name.", saveFolder);
-        if (string.IsNullOrEmpty(assetPath))
-        {
-            if (target != null) target.BuildTimeline();
-            return;
-        }
+        string assetPath = GetOutputPath(target, sourceAudio);
 
         try
         {
-            string projectRoot = Directory.GetParent(Application.dataPath).FullName;
-            string fullPath = Path.GetFullPath(Path.Combine(projectRoot, assetPath));
-            File.WriteAllText(fullPath, JsonUtility.ToJson(data, true), new UTF8Encoding(false));
-            AssetDatabase.ImportAsset(assetPath, ImportAssetOptions.ForceUpdate);
-            TextAsset imported = AssetDatabase.LoadAssetAtPath<TextAsset>(assetPath);
+            TextAsset imported = SaveTimeline(data, assetPath);
 
             if (imported == null)
             {
