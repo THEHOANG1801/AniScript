@@ -30,6 +30,19 @@ public class LStime_Gen : EditorWindow
     Vector2 windowScroll;
     string statusMessage = "";
 
+    LipsyncGM previewTarget; // Set while a preview is playing.
+    AudioClip previewAudio;
+    float previewTime;
+    float previewLength;
+    double previewLastUpdate;
+    Transform[] previewBones;
+    Vector3[] previewPositions;
+    Quaternion[] previewRotations;
+    Vector3[] previewScales;
+    TextAsset previousTimeFile;
+    AudioClip previousAudioClip;
+    AudioClip previousSourceClip;
+
     [MenuItem("Tools/Animator/Lipsync GM/LStime Generator", false, 30)]
     static void OpenWindow()
     {
@@ -43,12 +56,29 @@ public class LStime_Gen : EditorWindow
         inputMode = (InputMode)EditorPrefs.GetInt(InputModePrefKey, 0);
         recognizer = (RhubarbLipSync.Recognizer)EditorPrefs.GetInt(RecognizerPrefKey, 0);
         rhubarbPath = RhubarbLipSync.FindExecutable();
+        EditorApplication.update += UpdatePreview;
+        EditorApplication.playModeStateChanged += OnPlayModeChanged;
+        EditorSceneManager.sceneSaving += OnSceneSaving;
     }
+
+    void OnDisable()
+    {
+        StopPreview();
+        EditorApplication.update -= UpdatePreview;
+        EditorApplication.playModeStateChanged -= OnPlayModeChanged;
+        EditorSceneManager.sceneSaving -= OnSceneSaving;
+    }
+
+    void OnPlayModeChanged(PlayModeStateChange state) { StopPreview(); }
+
+    // Never save the scene with the mouth in the middle of a preview.
+    void OnSceneSaving(UnityEngine.SceneManagement.Scene scene, string path) { StopPreview(); }
 
     public static void OpenFor(LipsyncGM component)
     {
         var window = GetWindow<LStime_Gen>("LStime Generator");
         window.minSize = new Vector2(440f, 420f);
+        window.StopPreview();
         window.target = component;
         window.sourceTextFile = null;
         window.manualText = component != null ? component.text ?? "" : "";
@@ -189,6 +219,8 @@ public class LStime_Gen : EditorWindow
                 RunAfterGUI(() => Generate(inputText));
         }
 
+        DrawPreviewControls();
+
         if (inputMode == InputMode.VoiceOnly) DrawFolderOptions();
 
         if (!string.IsNullOrEmpty(statusMessage))
@@ -197,6 +229,149 @@ public class LStime_Gen : EditorWindow
             EditorGUILayout.HelpBox(statusMessage, statusMessage.StartsWith("Generated", StringComparison.Ordinal)
                 ? MessageType.Info : MessageType.Warning);
         }
+    }
+
+    void DrawPreviewControls()
+    {
+        if (previewTarget != null)
+        {
+            if (previewTarget != target || (sourceAudio != null && sourceAudio != previewAudio)) StopPreview();
+            else if (GUILayout.Button("■ Stop   " + Mathf.Max(0f, previewTime).ToString("0.0") + " / " + previewLength.ToString("0.0") + " s", GUILayout.Height(30f)))
+                StopPreview();
+            return;
+        }
+        if (target == null) return;
+
+        AudioClip clip;
+        TextAsset timeline;
+        string problem = FindPreviewInputs(out clip, out timeline);
+        using (new EditorGUI.DisabledScope(problem != null))
+        {
+            if (GUILayout.Button(new GUIContent("▶ Play on Rig", "Plays the audio and its .lstime on the rig in the Scene view."), GUILayout.Height(30f)))
+                StartPreview(clip, timeline);
+        }
+        if (problem != null) EditorGUILayout.HelpBox(problem, MessageType.None);
+    }
+
+    /// <summary>Finds what Play would use. Returns the reason when it cannot play, or null.</summary>
+    string FindPreviewInputs(out AudioClip clip, out TextAsset timeline)
+    {
+        clip = sourceAudio != null ? sourceAudio : target.GetAudioClip();
+        timeline = sourceAudio != null
+            ? AssetDatabase.LoadAssetAtPath<TextAsset>(GetOutputPath(target, sourceAudio))
+            : target.timeFile;
+
+        if (EditorUtility.IsPersistent(target)) return "To play, use a rig that is in the scene, not a prefab asset.";
+        if (!target.HasBakedData) return "To play, bake this rig's poses in the Lipsync GM window first.";
+        if (Application.isPlaying && !target.isActiveAndEnabled) return "To play, enable the rig and its LipsyncGM component.";
+        if (timeline == null)
+            return sourceAudio != null
+                ? "To play, generate the .lstime for this audio first."
+                : "To play, choose a Source Audio that has a .lstime.";
+        return null;
+    }
+
+    void StartPreview(AudioClip clip, TextAsset timeline)
+    {
+        StopPreview();
+        previousTimeFile = target.timeFile;
+        previousAudioClip = target.audioClip;
+        previousSourceClip = target.audioSource != null ? target.audioSource.clip : null;
+        string previousText = target.text;
+        previewBones = (Transform[])target.bones.Clone();
+        previewPositions = new Vector3[previewBones.Length];
+        previewRotations = new Quaternion[previewBones.Length];
+        previewScales = new Vector3[previewBones.Length];
+        for (int i = 0; i < previewBones.Length; i++)
+        {
+            if (previewBones[i] == null) continue;
+            previewPositions[i] = previewBones[i].localPosition;
+            previewRotations[i] = previewBones[i].localRotation;
+            previewScales[i] = previewBones[i].localScale;
+        }
+
+        previewTarget = target;
+        previewAudio = clip;
+        target.timeFile = timeline;
+        if (Application.isPlaying)
+        {
+            // The component must drive the bones itself here, or the Animator would overwrite them.
+            target.audioClip = clip;
+            if (target.audioSource != null) target.audioSource.clip = clip;
+            target.Speak();
+        }
+        else
+        {
+            target.BuildTimeline();
+            target.timeFile = previousTimeFile;
+        }
+        target.text = previousText; // Building from a file replaces the component's text.
+
+        if (target.Duration <= 0f)
+        {
+            string details = target.DebugInfo;
+            StopPreview();
+            statusMessage = "Could not play the .lstime: " + details;
+            return;
+        }
+
+        previewLength = target.Duration;
+        previewTime = clip != null ? target.audioOffset : 0f;
+        previewLastUpdate = EditorApplication.timeSinceStartup;
+        if (clip != null && (!Application.isPlaying || target.audioSource == null)) EditorAudioPreview.Play(clip);
+    }
+
+    void UpdatePreview()
+    {
+        if (ReferenceEquals(previewTarget, null)) return;
+        if (previewTarget == null) // The rig was deleted.
+        {
+            StopPreview();
+            return;
+        }
+
+        double now = EditorApplication.timeSinceStartup;
+        previewTime += (float)(now - previewLastUpdate);
+        previewLastUpdate = now;
+        if (Application.isPlaying ? !previewTarget.IsPlaying : previewTime >= previewLength)
+        {
+            StopPreview();
+            return;
+        }
+        if (!Application.isPlaying)
+        {
+            previewTarget.Evaluate(previewTime);
+            SceneView.RepaintAll();
+        }
+        Repaint();
+    }
+
+    void StopPreview()
+    {
+        if (ReferenceEquals(previewTarget, null)) return;
+        LipsyncGM rig = previewTarget;
+        previewTarget = null;
+        EditorAudioPreview.Stop();
+        if (rig != null)
+        {
+            if (Application.isPlaying)
+            {
+                rig.Stop();
+                rig.timeFile = previousTimeFile;
+                rig.audioClip = previousAudioClip;
+                if (rig.audioSource != null) rig.audioSource.clip = previousSourceClip;
+            }
+            for (int i = 0; i < previewBones.Length; i++)
+            {
+                if (previewBones[i] == null) continue;
+                previewBones[i].localPosition = previewPositions[i];
+                previewBones[i].localRotation = previewRotations[i];
+                previewBones[i].localScale = previewScales[i];
+            }
+        }
+        previewAudio = null;
+        SceneView.RepaintAll();
+        Repaint();
     }
 
     void DrawTextOptions()
@@ -278,6 +453,7 @@ public class LStime_Gen : EditorWindow
         EditorApplication.delayCall += () =>
         {
             if (this == null) return;
+            StopPreview();
             action();
             Repaint();
         };
