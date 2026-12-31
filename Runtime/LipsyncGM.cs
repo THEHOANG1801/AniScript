@@ -196,6 +196,9 @@ public partial class LipsyncGM : MonoBehaviour
         public List<PoseEntry> defaultPose = new List<PoseEntry>();
     }
 
+    /// <summary>A mouth pose held over a time range, detected directly from a voice recording.</summary>
+    public struct VoiceCue { public float start; public float end; public string pose; }
+
     public enum Emotion { Neutral, Happy, Sad }
     struct EmoMark { public int wordIndex; public Emotion emo; public float intensity; }
     struct EmoKey { public float time; public float happy; public float sad; }
@@ -927,7 +930,18 @@ public partial class LipsyncGM : MonoBehaviour
     public LipsyncTimeFileData GenerateTimeFileData(string inputText, AudioClip inputAudio)
     {
         BuildTimelineFromInputs(inputText, inputAudio);
+        return CaptureTimeFileData(inputText, inputAudio);
+    }
 
+    /// <summary>Builds timeline data from detected voice cues, without any text.</summary>
+    public LipsyncTimeFileData GenerateTimeFileData(List<VoiceCue> cues, AudioClip inputAudio)
+    {
+        BuildTimelineFromCues(cues, inputAudio);
+        return CaptureTimeFileData("", inputAudio);
+    }
+
+    LipsyncTimeFileData CaptureTimeFileData(string inputText, AudioClip inputAudio)
+    {
         var data = new LipsyncTimeFileData
         {
             sourceText = inputText ?? "",
@@ -996,8 +1010,6 @@ public partial class LipsyncGM : MonoBehaviour
         DebugInfo = string.IsNullOrEmpty(DebugInfo) ? info : DebugInfo + "\n" + info;
     }
 
-<<<<<<< Updated upstream
-=======
     static float CueOpenness(string pose)
     {
         switch (pose)
@@ -1126,7 +1138,6 @@ public partial class LipsyncGM : MonoBehaviour
         return syllables;
     }
 
->>>>>>> Stashed changes
     void ClearTimelineState()
     {
         keys.Clear();

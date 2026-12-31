@@ -1092,9 +1092,26 @@ public static class LipSyncPoseSuggester
         else Debug.LogError(msg, ls);
     }
 
+    // PuppetFace is optional and only used through reflection, so projects without it just skip these actions.
+    static bool HasPuppetFace(string typeName, string action)
+    {
+        foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
+            if (assembly.GetType("PuppetFace." + typeName) != null) return true;
+        Debug.Log("LipsyncGM: PuppetFace is not installed in this project. Skipped: " + action + ".");
+        return false;
+    }
+
+    public static void LinkPuppetFaceLipSyncDialog(LipsyncGM ls)
+    {
+        if (ls == null || !HasPuppetFace("LipSync", "Link LipSync to Blendshapes")) return;
+        string msg;
+        if (LinkPuppetFaceLipSync(ls, out msg)) Debug.Log(msg, ls);
+        else Debug.LogWarning(msg, ls);
+    }
+
     public static void ExportVisemesToBlendShapeManagerDialog(LipsyncGM ls)
     {
-        if (ls == null) return;
+        if (ls == null || !HasPuppetFace("BlendShapeManager", "Export Visemes to BlendShapeManager")) return;
         string msg;
         if (ExportVisemesToBlendShapeManager(ls, out msg)) Debug.Log(msg, ls);
         else Debug.LogError(msg, ls);

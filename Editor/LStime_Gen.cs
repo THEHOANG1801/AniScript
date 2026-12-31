@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using UnityEditor;
@@ -7,8 +8,6 @@ using UnityEngine;
 
 public class LStime_Gen : EditorWindow
 {
-<<<<<<< Updated upstream
-=======
     enum InputMode { TextAndAudio, VoiceOnly }
 
     static readonly string[] InputModeLabels = { "Text + Audio", "Voice Only (Rhubarb)" };
@@ -21,7 +20,6 @@ public class LStime_Gen : EditorWindow
     string rhubarbPath;
     DefaultAsset audioFolder;
     bool includeSubfolders = true;
->>>>>>> Stashed changes
     LipsyncGM target;
     AudioClip sourceAudio;
     TextAsset sourceTextFile;
@@ -38,6 +36,13 @@ public class LStime_Gen : EditorWindow
         LipsyncGM selected = Selection.activeGameObject != null
             ? Selection.activeGameObject.GetComponent<LipsyncGM>() : null;
         OpenFor(selected);
+    }
+
+    void OnEnable()
+    {
+        inputMode = (InputMode)EditorPrefs.GetInt(InputModePrefKey, 0);
+        recognizer = (RhubarbLipSync.Recognizer)EditorPrefs.GetInt(RecognizerPrefKey, 0);
+        rhubarbPath = RhubarbLipSync.FindExecutable();
     }
 
     public static void OpenFor(LipsyncGM component)
@@ -144,13 +149,11 @@ public class LStime_Gen : EditorWindow
     void DrawContents()
     {
         EditorGUILayout.HelpBox(
-            "Generate a standalone .lstime from text and audio. A LipsyncGM rig is optional; assign one only if you also want to load the generated timeline onto it.",
+            "Generate a standalone .lstime from text and audio, or from the voice alone. A LipsyncGM rig is optional; assign one only if you also want to load the generated timeline onto it.",
             MessageType.Info);
 
         target = (LipsyncGM)EditorGUILayout.ObjectField("LipsyncGM Rig (optional)", target, typeof(LipsyncGM), true);
         sourceAudio = (AudioClip)EditorGUILayout.ObjectField("Source Audio", sourceAudio, typeof(AudioClip), false);
-<<<<<<< Updated upstream
-=======
 
         EditorGUI.BeginChangeCheck();
         inputMode = (InputMode)EditorGUILayout.Popup("Input", (int)inputMode, InputModeLabels);
@@ -198,7 +201,6 @@ public class LStime_Gen : EditorWindow
 
     void DrawTextOptions()
     {
->>>>>>> Stashed changes
         sourceTextFile = (TextAsset)EditorGUILayout.ObjectField("Text File (optional)", sourceTextFile, typeof(TextAsset), false);
 
         if (sourceTextFile == null)
@@ -214,38 +216,37 @@ public class LStime_Gen : EditorWindow
                 "Using text from " + sourceTextFile.name + " (" + sourceTextFile.text.Length + " characters). Clear the Text File field to enter text manually.",
                 MessageType.None);
         }
+    }
 
-        using (new EditorGUI.DisabledScope(target == null))
+    void DrawRhubarbOptions()
+    {
+        EditorGUI.BeginChangeCheck();
+        recognizer = (RhubarbLipSync.Recognizer)EditorGUILayout.Popup("Voice Language", (int)recognizer, RecognizerLabels);
+        if (EditorGUI.EndChangeCheck()) EditorPrefs.SetInt(RecognizerPrefKey, (int)recognizer);
+
+        using (new EditorGUILayout.HorizontalScope())
         {
-            assignTimelineToTarget = EditorGUILayout.ToggleLeft("Assign generated .lstime to LipsyncGM", assignTimelineToTarget);
-            using (new EditorGUI.DisabledScope(!assignTimelineToTarget || target == null))
-                assignAudioForPlayback = EditorGUILayout.ToggleLeft("Also set source audio for playback", assignAudioForPlayback);
+            EditorGUILayout.LabelField(new GUIContent("Rhubarb"),
+                new GUIContent(string.IsNullOrEmpty(rhubarbPath) ? "Not found" : rhubarbPath, rhubarbPath));
+            if (GUILayout.Button("Browse...", GUILayout.Width(75f)))
+            {
+                string folder = string.IsNullOrEmpty(rhubarbPath) ? "" : Path.GetDirectoryName(rhubarbPath);
+                string extension = Application.platform == RuntimePlatform.WindowsEditor ? "exe" : "";
+                string picked = EditorUtility.OpenFilePanel("Select the Rhubarb executable", folder, extension);
+                if (!string.IsNullOrEmpty(picked))
+                {
+                    RhubarbLipSync.SetExecutable(picked);
+                    rhubarbPath = picked;
+                }
+                GUIUtility.ExitGUI();
+            }
         }
-        if (target == null)
-            EditorGUILayout.HelpBox("No rig selected: the timeline will be saved as a standalone asset. To play it later, assign it to a LipsyncGM with baked pose data.", MessageType.None);
-
-        string inputText = sourceTextFile != null ? sourceTextFile.text : manualText;
-        bool audioCanBeAnalyzed = sourceAudio != null && sourceAudio.loadType != AudioClipLoadType.Streaming;
-        if (sourceAudio != null && !audioCanBeAnalyzed)
-        {
+        if (string.IsNullOrEmpty(rhubarbPath))
             EditorGUILayout.HelpBox(
-                "This clip uses Streaming load type, which LipsyncGM cannot analyze with GetData. Change it to Decompress On Load or Compressed In Memory before generating.",
+                "Rhubarb was not found in this project. Browse to rhubarb.exe and keep its 'res' folder beside it.",
                 MessageType.Warning);
-        }
-
-        EditorGUILayout.Space(6f);
-        using (new EditorGUI.DisabledScope(!audioCanBeAnalyzed || string.IsNullOrWhiteSpace(inputText)))
-        {
-            if (GUILayout.Button("Generate .lstime", GUILayout.Height(30f)))
-                Generate(inputText);
-        }
-
-        if (!string.IsNullOrEmpty(statusMessage))
-        {
-            EditorGUILayout.Space(6f);
-            EditorGUILayout.HelpBox(statusMessage, statusMessage.StartsWith("Generated", StringComparison.Ordinal)
-                ? MessageType.Info : MessageType.Warning);
-        }
+        else
+            EditorGUILayout.HelpBox("Mouth shapes are detected directly from the voice. No text is needed.", MessageType.None);
     }
 
     void DrawFolderOptions()
@@ -440,13 +441,24 @@ public class LStime_Gen : EditorWindow
 
     void Generate(string inputText)
     {
-        if (sourceAudio == null || string.IsNullOrWhiteSpace(inputText)) return;
+        if (sourceAudio == null) return;
+        statusMessage = "";
 
         LipsyncTimeFileData data;
         string buildInfo;
         try
         {
-            data = BuildTimeFileData(target, inputText, sourceAudio, out buildInfo);
+            if (inputMode == InputMode.VoiceOnly)
+            {
+                List<LipsyncGM.VoiceCue> cues = RhubarbLipSync.Analyze(sourceAudio, rhubarbPath, recognizer);
+                if (cues == null)
+                {
+                    statusMessage = "Voice analysis cancelled.";
+                    return;
+                }
+                data = BuildTimeFileData(target, generator => generator.GenerateTimeFileData(cues, sourceAudio), out buildInfo);
+            }
+            else data = BuildTimeFileData(target, inputText, sourceAudio, out buildInfo);
         }
         catch (Exception e)
         {
@@ -459,7 +471,9 @@ public class LStime_Gen : EditorWindow
         if (data == null || data.poses == null || data.poses.Count == 0)
         {
             if (target != null) target.BuildTimeline();
-            statusMessage = "No pose keys were generated. Check the text and the rig's pose slots.";
+            statusMessage = inputMode == InputMode.VoiceOnly
+                ? "No speech was detected in the audio."
+                : "No pose keys were generated. Check the text and the rig's pose slots.";
             return;
         }
 
@@ -508,6 +522,11 @@ public class LStime_Gen : EditorWindow
 
     static LipsyncTimeFileData BuildTimeFileData(LipsyncGM settingsSource, string inputText, AudioClip inputAudio, out string buildInfo)
     {
+        return BuildTimeFileData(settingsSource, generator => generator.GenerateTimeFileData(inputText, inputAudio), out buildInfo);
+    }
+
+    static LipsyncTimeFileData BuildTimeFileData(LipsyncGM settingsSource, Func<LipsyncGM, LipsyncTimeFileData> build, out string buildInfo)
+    {
         GameObject temporaryObject = null;
         LipsyncGM generator = settingsSource;
         if (generator == null)
@@ -518,7 +537,7 @@ public class LStime_Gen : EditorWindow
 
         try
         {
-            LipsyncTimeFileData data = generator.GenerateTimeFileData(inputText, inputAudio);
+            LipsyncTimeFileData data = build(generator);
             buildInfo = generator.DebugInfo;
             return data;
         }
